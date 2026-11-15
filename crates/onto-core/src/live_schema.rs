@@ -851,6 +851,55 @@ fn stored_error(e: &str) -> String {
     }
 }
 
+/// A plan error as a planner who may not read every object it quotes sees
+/// it (D10): like [`stored_error`], it says only what failed.
+fn unreadable_error(e: &str) -> String {
+    if e.starts_with(MIGRATION_INVALID) {
+        format!("{MIGRATION_INVALID} (its error names objects you may not read)")
+    } else {
+        stored_error(e)
+    }
+}
+
+/// Whether `p` may read every object `mutations` touch: each object they
+/// write, patch or delete, and both ends of each link. An object the
+/// migration creates (a retyped one) is judged by what it is written with;
+/// a link end that is neither stored nor written counts as unreadable.
+fn reads_every_touched(p: &Principal, g: &Graph, mutations: &[Mutation], default_ws: &str) -> bool {
+    let created: HashMap<String, &EntityInput> = mutations
+        .iter()
+        .filter_map(|m| match m {
+            Mutation::Upsert(input) => crate::engine::entity_id(input).ok().map(|(id, _)| (id, input)),
+            _ => None,
+        })
+        .collect();
+    let readable = |id: &str| match g.get(id) {
+        Some(e) => policy::visible(p, e, g),
+        None => created.get(id).is_some_and(|input| {
+            let e = Entity {
+                id: id.to_string(),
+                kind: input.kind.clone(),
+                workspace: input.workspace.clone().unwrap_or_else(|| default_ws.to_string()),
+                title: String::new(),
+                state: None,
+                props: input.props.clone(),
+                aliases: Vec::new(),
+                provenance: None,
+                created_at: 0,
+                updated_at: 0,
+                revision: 0,
+            };
+            policy::visible(p, &e, g)
+        }),
+    };
+    mutations.iter().all(|m| match m {
+        Mutation::Upsert(_) | Mutation::Event(_) => true,
+        Mutation::Patch(x) => readable(&x.id),
+        Mutation::Delete(x) => readable(&x.id),
+        Mutation::Link(l) | Mutation::Unlink(l) => readable(&l.from) && readable(&l.to),
+    }) && created.keys().all(|id| readable(id))
+}
+
 /// How the risk names a breaking change (`op target`) with its reasons
 /// (joined with `"; "`).
 fn breaking_risk(change: &str, reasons: &str) -> String {
@@ -1202,6 +1251,28 @@ fn check_new_name(what: &str, name: &str) -> std::result::Result<(), String> {
     }
 }
 
+/// The type or interface other than `object_type` itself that declares
+/// property `name` for `object_type` or for a kind below it: an ancestor, an
+/// interface of its chain, or a subtype or implementer that declares it.
+fn name_held(s: &Schema, object_type: &str, name: &str) -> Option<String> {
+    let chain = s.type_chain(object_type);
+    let ancestor = chain.iter().skip(1).find(|t| t.properties.contains_key(name)).map(|t| t.name.clone());
+    let interface = || {
+        chain
+            .iter()
+            .flat_map(|t| t.implements.iter())
+            .find(|i| s.interfaces.get(*i).is_some_and(|i| i.properties.contains_key(name)))
+            .cloned()
+    };
+    let below = || {
+        s.object_types
+            .iter()
+            .find(|(k, t)| k.as_str() != object_type && s.kind_is(k, object_type) && t.properties.contains_key(name))
+            .map(|(k, _)| k.clone())
+    };
+    ancestor.or_else(interface).or_else(below)
+}
+
 /// Apply `changes` to a copy of `base` and compile the result.
 /// Glossary words that name an object type or link type the changes delete
 /// (and that no later change put back) go with it: a word for a deleted
@@ -1328,10 +1399,16 @@ pub(crate) fn apply_one(s: &mut Schema, c: &SchemaChange) -> std::result::Result
         }
         SchemaChange::RenameProperty { object_type, from, to } => {
             check_new_name("property", to)?;
-            let ty = s.object_types.get_mut(object_type).ok_or_else(|| format!("unknown object type {object_type}"))?;
-            if ty.properties.contains_key(to) {
+            if s.object_types.get(object_type).is_some_and(|t| t.properties.contains_key(to)) {
                 return Err(format!("{object_type} already declares {to}"));
             }
+            // The renamed values would land on a name the objects already
+            // have, overwriting what they hold there, and pass a unique
+            // tuple over it unjudged.
+            if let Some(owner) = name_held(s, object_type, to) {
+                return Err(format!("{object_type} already has {to} (declared by {owner})"));
+            }
+            let ty = s.object_types.get_mut(object_type).ok_or_else(|| format!("unknown object type {object_type}"))?;
             let def = ty.properties.remove(from).ok_or_else(|| format!("{object_type} does not declare {from}"))?;
             ty.properties.insert(to.clone(), def);
             if let Some(b) = &mut ty.backing
@@ -1916,6 +1993,11 @@ enum Issue {
     BadState(String),
     /// A value no longer fits its property.
     BadValue(String),
+    /// A value only a typed rule refuses (`date`, `items`, `min`, `max`),
+    /// under a definition whose value rule the change leaves as it was: it
+    /// was stored before that rule (an undo or a merge restores such values,
+    /// D6), so the change does not break it (a warning).
+    LegacyValue(String),
     /// A value of a property that is no longer defined.
     RemovedProperty(String),
     /// A newly required property is missing (warning).
@@ -2391,6 +2473,57 @@ pub(crate) fn plan(
                 || rel.is_some_and(|r| s.rels.contains(r))
         })
     };
+    // The change a value issue of `kind` goes with: the one that alters the
+    // definition of `prop` for it. First a property change on a type of its
+    // chain (before or after the change) or an interface above it, then a
+    // put of one of those whose own definition of `prop` judges values
+    // differently or that moves the kind, else the first change whose scope
+    // holds it. A put that only edits a description is not what a value
+    // issue is about.
+    let value_change = |kind: &str, prop: &str| -> Option<usize> {
+        let mut above: BTreeSet<&str> = BTreeSet::new();
+        for s in [base, &new] {
+            for t in s.type_chain(kind) {
+                above.insert(t.name.as_str());
+                above.extend(t.implements.iter().map(String::as_str));
+            }
+        }
+        let differs = |a: Option<&PropertyDef>, b: Option<&PropertyDef>| a.map(value_rule) != b.map(value_rule);
+        let changes = &set.changes;
+        changes
+            .iter()
+            .position(|c| match c {
+                SchemaChange::PutProperty { object_type, name, def, .. } => {
+                    above.contains(object_type.as_str())
+                        && name == prop
+                        && differs(base.object_types.get(object_type).and_then(|t| t.properties.get(name)), Some(def))
+                }
+                SchemaChange::DeleteProperty { object_type, name, .. } => {
+                    above.contains(object_type.as_str()) && name == prop
+                }
+                SchemaChange::RenameProperty { object_type, from, to } => {
+                    above.contains(object_type.as_str()) && (from == prop || to == prop)
+                }
+                _ => false,
+            })
+            .or_else(|| {
+                changes.iter().position(|c| match c {
+                    SchemaChange::PutObjectType { name, def, .. } if above.contains(name.as_str()) => {
+                        base.object_types.get(name).is_none_or(|old| {
+                            old.extends != def.extends
+                                || old.implements != def.implements
+                                || differs(old.properties.get(prop), def.properties.get(prop))
+                        })
+                    }
+                    SchemaChange::PutInterface { name, def } if above.contains(name.as_str()) => base
+                        .interfaces
+                        .get(name)
+                        .is_none_or(|old| differs(old.properties.get(prop), def.properties.get(prop))),
+                    _ => false,
+                })
+            })
+            .or_else(|| attribute(Some(kind), Some(prop), None))
+    };
     // A bare acknowledge; one with a check accepts only that check's issues.
     let acknowledged = |change: Option<usize>| -> bool {
         migs.iter().any(|mg| {
@@ -2500,17 +2633,23 @@ pub(crate) fn plan(
                     None => needs.push(format!("{reason}: add map_states")),
                 }
             }
-            Issue::BadValue(prop) | Issue::RemovedProperty(prop) => {
+            Issue::BadValue(prop) | Issue::RemovedProperty(prop) | Issue::LegacyValue(prop) => {
                 let removed_prop = matches!(issue, Issue::RemovedProperty(_));
-                let at = attribute(Some(kind), Some(prop), None);
-                breaking = true;
+                // The change does not break values stored before an unchanged
+                // typed rule: they are a warning, which a migration may still
+                // resolve.
+                let legacy = matches!(issue, Issue::LegacyValue(_));
+                let at = value_change(kind, prop);
                 let reason = if removed_prop {
                     format!("{n} {kind} entities hold values of {prop}, which the new schema no longer defines")
                 } else {
                     let expected = new.prop_def(kind, prop).map(PropertyDef::expected).unwrap_or_default();
                     format!("{n} {kind} entities hold values of {prop} that are not {expected}")
                 };
-                add_reason(&mut impacts, at, reason.clone());
+                if !legacy {
+                    breaking = true;
+                    add_reason(&mut impacts, at, reason.clone());
+                }
                 let resolver = migs.iter().find(|mg| match &mg.m {
                     Migration::SetDefault { kind: k, property: p, .. }
                     | Migration::Convert { kind: k, property: p }
@@ -2561,6 +2700,10 @@ pub(crate) fn plan(
                         }
                     }
                     _ if gone => {}
+                    _ if legacy => warnings.push(format!(
+                        "{reason}; they were stored before that rule (set_default, convert or drop_values would fix \
+                         them)"
+                    )),
                     _ if removed_prop && !strict && acknowledged(at) => {
                         warnings.push(format!("{n} {kind} entities keep untyped values of {prop} (acknowledged)"));
                     }
@@ -2848,7 +2991,13 @@ pub(crate) fn plan(
             let key = id.split_once(':').map(|(_, k)| k).unwrap_or(id);
             let new_id = format!("{to}:{key}");
             if g.contains(&new_id) && !fixes.get(&new_id).is_some_and(|x| x.delete || x.retype.is_some()) {
-                plan.errors.push(format!("{RETYPE_TAKEN}{id}: {new_id} already exists"));
+                // Both ids are named only to a planner who may read both (D10).
+                let taken = format!("{RETYPE_TAKEN}{id}: {new_id} already exists");
+                plan.errors.push(if readable_id(id) && readable_id(&new_id) {
+                    taken
+                } else {
+                    unreadable_error(&taken)
+                });
             }
             id_map.insert(id.as_str(), new_id);
         }
@@ -2964,7 +3113,7 @@ pub(crate) fn plan(
             Migration::SetDefault { kind, property, .. }
             | Migration::Convert { kind, property }
             | Migration::DropValues { kind, property } => per_kind.keys().any(|(kk, i)| match i {
-                Issue::BadValue(p) | Issue::RemovedProperty(p) | Issue::MissingRequired(p) => {
+                Issue::BadValue(p) | Issue::LegacyValue(p) | Issue::RemovedProperty(p) | Issue::MissingRequired(p) => {
                     property.as_deref() == Some(p.as_str()) && kind_matches(base, &new, kk, kind.as_deref())
                 }
                 _ => false,
@@ -3224,7 +3373,7 @@ struct Neutral<'g> {
 }
 
 /// What became of one issue.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Outcome {
     /// A migration resolves it.
     Migrated,
@@ -3341,10 +3490,16 @@ struct Resolved<'g> {
 /// those no migration resolves, the warning those an `acknowledge` keeps.
 /// An object holding several of the kind's properties counts once.
 fn neutral_texts(issues: &[Resolved<'_>]) -> Vec<(String, String)> {
-    let count = |kind: &str, only: Option<Outcome>| -> usize {
-        let of_kind = issues.iter().filter(|r| r.neutral.kind == kind && only.is_none_or(|o| o == r.outcome));
-        of_kind.flat_map(|r| r.neutral.holders.iter().copied()).collect::<BTreeSet<&str>>().len()
-    };
+    // The holders per kind, of all its issues and of those with each
+    // outcome: one pass, not one per issue.
+    let mut holders: HashMap<(&str, Option<Outcome>), BTreeSet<&str>> = HashMap::new();
+    for r in issues {
+        let kind = r.neutral.kind.as_str();
+        for key in [(kind, None), (kind, Some(r.outcome))] {
+            holders.entry(key).or_default().extend(r.neutral.holders.iter().copied());
+        }
+    }
+    let count = |kind: &str, only: Option<Outcome>| holders.get(&(kind, only)).map_or(0, BTreeSet::len);
     let mut out = Vec::new();
     for r in issues {
         let (kind, texts) = (r.neutral.kind.as_str(), r.neutral.texts);
@@ -3454,6 +3609,49 @@ fn property_loosening(old: &PropertyDef, new: &PropertyDef, owner: &str) -> Vec<
         out.push(format!("widens {owner} from date to {}", new.ty.name()));
     }
     out
+}
+
+/// What `old` to `new` loosens on one link property beyond
+/// [`property_loosening`] (`owner` names it): every rule of a link property
+/// is enforced (D4), so a type widened, enum values added, a pattern dropped
+/// or changed, or a `max_length` dropped or raised loosens it too.
+fn link_property_loosening(old: &PropertyDef, new: &PropertyDef, owner: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    // A widened `date` is named by property_loosening.
+    if old.ty != PropType::Date && widens(old.ty, new.ty) {
+        out.push(format!("widens {owner} from {} to {}", old.ty.name(), new.ty.name()));
+    }
+    if old.ty == PropType::Enum && new.ty == PropType::Enum {
+        let added: Vec<&str> = new.values.iter().filter(|v| !old.values.contains(v)).map(String::as_str).collect();
+        if !added.is_empty() {
+            out.push(format!("adds values {} to {owner}", added.join("|")));
+        }
+    }
+    match (&old.pattern, &new.pattern) {
+        (Some(_), None) => out.push(format!("drops pattern of {owner}")),
+        (Some(a), Some(b)) if a != b => out.push(format!("changes pattern of {owner}")),
+        _ => {}
+    }
+    match (old.max_length, new.max_length) {
+        (Some(a), None) => out.push(format!("drops max_length {a} of {owner}")),
+        (Some(a), Some(b)) if b > a => out.push(format!("raises max_length of {owner} from {a} to {b}")),
+        _ => {}
+    }
+    out
+}
+
+/// The declaration a kind's effective definition of `prop` comes from (as
+/// [`Schema::prop_def`] resolves it): a type of its chain, else an
+/// interface (`interface name`).
+fn prop_owner(s: &Schema, kind: &str, prop: &str) -> Option<String> {
+    let chain = s.type_chain(kind);
+    chain.iter().find(|t| t.properties.contains_key(prop)).map(|t| t.name.clone()).or_else(|| {
+        chain
+            .iter()
+            .flat_map(|t| t.implements.iter())
+            .find(|i| s.interfaces.get(*i).is_some_and(|x| x.properties.contains_key(prop)))
+            .map(|i| format!("interface {i}"))
+    })
 }
 
 /// What one link-count bound loosens from `old` to `new`.
@@ -4386,7 +4584,10 @@ impl<'a, 'g> Evolution<'a, 'g> {
                     }
                     count += 1;
                     prior += accepted.len();
-                    sharing.extend(group.iter().enumerate().filter(|(i, _)| !accepted.contains(i)).map(|(_, e)| *e));
+                    // `accepted` is in ascending order (accepted_before).
+                    sharing.extend(
+                        group.iter().enumerate().filter(|(i, _)| accepted.binary_search(i).is_err()).map(|(_, e)| *e),
+                    );
                 }
                 if sharing.is_empty() {
                     continue;
@@ -4445,7 +4646,7 @@ impl<'a, 'g> Evolution<'a, 'g> {
     /// stored kinds one old scope holds. The others share the tuple anew (a
     /// retype moves them in, a migration writes their value, a wider scope
     /// takes them in), and only they are the change's issue, as the write
-    /// judge would refuse only them.
+    /// judge would refuse only them. The indexes come in ascending order.
     fn accepted_before(
         &self,
         group: &[&'g Entity],
@@ -4519,10 +4720,30 @@ impl<'a, 'g> Evolution<'a, 'g> {
                         }
                     }
                     None if dropped => {
-                        let at = self
-                            .put_of(name, |old, def| old.unique != def.unique)
-                            .or_else(|| self.kind_change(name, KindRule::Unique));
-                        out.push((at, format!("drops {text}")))
+                        // The type keeps the tuple, but a kind it held left it:
+                        // the change that moves that kind is the cause.
+                        let left = ty
+                            .unique
+                            .iter()
+                            .any(|m| tuple_within(m, tuple))
+                            .then(|| {
+                                self.old
+                                    .concrete_kinds(name)
+                                    .into_iter()
+                                    .find(|k| self.new.object_types.contains_key(k) && !self.new.kind_is(k, name))
+                            })
+                            .flatten();
+                        match left {
+                            Some(k) => {
+                                out.push((self.kind_change(&k, KindRule::Place), format!("takes {k} out of {text}")))
+                            }
+                            None => {
+                                let at = self
+                                    .put_of(name, |old, def| old.unique != def.unique)
+                                    .or_else(|| self.kind_change(name, KindRule::Unique));
+                                out.push((at, format!("drops {text}")))
+                            }
+                        }
                     }
                     None => {}
                 }
@@ -4541,6 +4762,35 @@ impl<'a, 'g> Evolution<'a, 'g> {
                     })
                     .or_else(|| self.kind_change(name, KindRule::Any));
                 for reason in property_loosening(before, def, &format!("{name}.{p}")) {
+                    out.push((at, reason));
+                }
+            }
+        }
+        // A loosening that reaches a kind through its chain: an override of
+        // a stricter inherited or interface definition, a move to a looser
+        // parent or interface, a dropped override that exposes a looser
+        // parent. It is named on the kind where it starts (its own
+        // declaration or its own `extends` or `implements` changed); where
+        // the definition comes from the same declaration before and after,
+        // the passes over declarations name it.
+        for (kind, ty) in &self.new.object_types {
+            let Some(old_ty) = self.old.object_types.get(kind) else { continue };
+            let moved = old_ty.extends != ty.extends || old_ty.implements != ty.implements;
+            for (p, def) in self.new.all_props(kind) {
+                let Some(before) = self.old.prop_def(kind, p) else { continue };
+                let starts_here = moved || old_ty.properties.contains_key(p) != ty.properties.contains_key(p);
+                if !starts_here || prop_owner(self.old, kind, p) == prop_owner(self.new, kind, p) {
+                    continue;
+                }
+                let at = self
+                    .set
+                    .changes
+                    .iter()
+                    .position(|c| {
+                        matches!(c, SchemaChange::PutProperty { object_type, name: n, .. } if object_type == kind && n == p)
+                    })
+                    .or_else(|| self.kind_change(kind, KindRule::Any));
+                for reason in property_loosening(before, def, &format!("{kind}.{p}")) {
                     out.push((at, reason));
                 }
             }
@@ -4578,7 +4828,12 @@ impl<'a, 'g> Evolution<'a, 'g> {
                         if before.required && !def.required {
                             out.push((at, format!("makes link property {p} of {name} optional")));
                         }
-                        for reason in property_loosening(before, def, &format!("link {name}.{p}")) {
+                        let owner = format!("link {name}.{p}");
+                        for reason in property_loosening(before, def, &owner) {
+                            out.push((at, reason));
+                        }
+                        // Every rule of a link property is enforced (D4).
+                        for reason in link_property_loosening(before, def, &owner) {
                             out.push((at, reason));
                         }
                     }
@@ -4617,7 +4872,18 @@ fn entity_issues(base: &Schema, new: &Schema, e: &Entity) -> Vec<Issue> {
     }
     for (k, v) in &e.props {
         match new.prop_def(&e.kind, k) {
-            Some(def) if !def.accepts(v) => out.push(Issue::BadValue(k.clone())),
+            Some(def) if !def.accepts(v) => {
+                // A detector runs only where the effective rule differs
+                // (TYPED.md section 7.1).
+                let unchanged = base
+                    .prop_def(&e.kind, k)
+                    .is_some_and(|old| value_rule(old) == value_rule(def) && stored_before_rule(old, v));
+                out.push(if unchanged && def.accepts_untyped(v) {
+                    Issue::LegacyValue(k.clone())
+                } else {
+                    Issue::BadValue(k.clone())
+                });
+            }
             None if base.prop_def(&e.kind, k).is_some() => out.push(Issue::RemovedProperty(k.clone())),
             _ => {}
         }
@@ -5694,15 +5960,21 @@ impl Ontology {
         Ok(())
     }
 
-    /// Stage the migration to surface validation errors in the plan.
+    /// Stage the migration to surface validation errors in the plan. The
+    /// staging error quotes stored values of the objects the migration
+    /// writes; it is shown as it is only to a planner who may read every one
+    /// of them, and as the neutral stored text otherwise (D10).
     fn check_migration(&self, g: &Graph, planned: &mut Planned, p: &Principal) {
         let (Some(schema), true) = (&planned.schema, planned.plan.valid) else { return };
         if planned.mutations.is_empty() {
             return;
         }
-        let ctx = migration_ctx(&ActionContext::new(p.clone(), self.options().default_workspace.clone()));
+        let ws = self.options().default_workspace.clone();
+        let ctx = migration_ctx(&ActionContext::new(p.clone(), ws.clone()));
         if let Err(e) = self.stage_only(g, schema, &ctx, planned.mutations.clone(), true) {
-            planned.plan.errors.push(format!("{MIGRATION_INVALID}: {e}"));
+            let raw = format!("{MIGRATION_INVALID}: {e}");
+            let shown = if reads_every_touched(p, g, &planned.mutations, &ws) { raw } else { unreadable_error(&raw) };
+            planned.plan.errors.push(shown);
             planned.plan.valid = false;
         }
     }

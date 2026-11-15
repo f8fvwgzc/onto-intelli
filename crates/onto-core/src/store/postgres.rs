@@ -453,6 +453,47 @@ fn sqlstate_class(code: Option<&str>) -> ErrorClass {
     }
 }
 
+/// How many more times [`PgStore`]'s `write` runs a transaction that the
+/// server rolled back in full.
+const WRITE_RETRIES: u32 = 3;
+
+/// `40P01` deadlock_detected and `40001` serialization_failure: the server
+/// rolled the whole transaction back, so the same transaction can run again.
+fn rolled_back(code: Option<&str>) -> bool {
+    matches!(code, Some("40P01" | "40001"))
+}
+
+/// Why a write transaction failed: the server rolled it back in full (worth
+/// running again as it is), or anything else (reported as it is).
+enum TxError {
+    RolledBack(sqlx::Error),
+    Failed(Error),
+}
+
+impl From<sqlx::Error> for TxError {
+    fn from(e: sqlx::Error) -> Self {
+        match &e {
+            sqlx::Error::Database(d) if rolled_back(d.code().as_deref()) => TxError::RolledBack(e),
+            _ => TxError::Failed(e.into()),
+        }
+    }
+}
+
+impl From<Error> for TxError {
+    fn from(e: Error) -> Self {
+        TxError::Failed(e)
+    }
+}
+
+impl From<TxError> for Error {
+    fn from(e: TxError) -> Self {
+        match e {
+            TxError::RolledBack(e) => e.into(),
+            TxError::Failed(e) => e,
+        }
+    }
+}
+
 /// Run `fut` on `handle` and wait for it from synchronous code.
 fn run_on<T, F>(handle: &Handle, shared: bool, fut: F) -> Result<T>
 where
@@ -1282,299 +1323,314 @@ impl Store for PgStore {
             None => None,
         };
         self.block(async move {
-            let mut tx = pool.begin().await?;
-            // First, so a lost lease writes nothing and a takeover waits for this commit.
-            if let Some(f) = &fence {
-                check_fence(&mut tx, &tables, f).await?;
-            }
-            // Runs settle only while they are still running: a run is
-            // completed at most once.
-            if let Some(doc) = &runs {
-                let n = settle_runs(&mut tx, &tables, doc).await?;
-                if n != run_ids.len() {
-                    return Err(settled(&run_ids.join(", ")));
-                }
-            }
-            // Timers commit with what they wait for (a run in `retry` and its timer).
-            for (name, delay, doc) in &timers {
-                sqlx::query(sql(format!(
-                    "INSERT INTO {tm} (name, due_at, doc) VALUES ($1, {now} + $2, $3::jsonb) \
-                     ON CONFLICT (name) DO UPDATE SET due_at = EXCLUDED.due_at, doc = EXCLUDED.doc",
-                    tm = tables.timers,
-                    now = tables.now
-                )))
-                .bind(name)
-                .bind(*delay)
-                .bind(doc)
-                .execute(&mut *tx)
-                .await?;
-            }
-            let mut seq: i64 = 0;
-            if bumps || min_writer.is_some() {
-                seq = lock_head(&mut tx, &tables.head).await?;
-                if bumps
-                    && let Some(expected) = expect
-                    && expected as i64 != seq
-                {
-                    return Err(Error::Stale(format!("store is at commit {seq}, batch was staged at {expected}")));
-                }
-            }
-            // The writer fence rises with the write that needs it, never falls.
-            if let Some(v) = min_writer {
-                sqlx::query(sql(format!("UPDATE {} SET min_writer = GREATEST(min_writer, $1) WHERE id = 1", tables.head)))
-                    .bind(v)
-                    .execute(&mut *tx)
-                    .await?;
-            }
-            for chunk in del_l.chunks(CHUNK) {
-                let (s, r, d) = split3(chunk);
-                sqlx::query(sql(format!(
-                    "DELETE FROM {} l USING UNNEST($1::text[], $2::text[], $3::text[]) AS k(src, rel, dst) \
-                     WHERE l.src = k.src AND l.rel = k.rel AND l.dst = k.dst",
-                    tables.links
-                )))
-                .bind(s)
-                .bind(r)
-                .bind(d)
-                .execute(&mut *tx)
-                .await?;
-            }
-            for chunk in del_e.chunks(CHUNK) {
-                let ids = chunk.to_vec();
-                sqlx::query(sql(format!("DELETE FROM {} WHERE id = ANY($1)", tables.entities)))
-                    .bind(&ids)
-                    .execute(&mut *tx)
-                    .await?;
-                sqlx::query(sql(format!("DELETE FROM {} WHERE src = ANY($1) OR dst = ANY($1)", tables.links)))
-                    .bind(&ids)
-                    .execute(&mut *tx)
-                    .await?;
-            }
-            // Entities whose searchable text changed are marked for the
-            // vectorizer; the others keep their vector, so an update that
-            // touches no indexed column can stay a HOT update.
-            for keep_vector in [false, true] {
-                let rows: Vec<&EntityRow> = put_e.iter().filter(|r| r.keep_vector == keep_vector).collect();
-                for chunk in rows.chunks(CHUNK) {
-                    let mut c: EntityColumns = Default::default();
-                    for r in chunk {
-                        c.0.push(r.id.clone());
-                        c.1.push(r.kind.clone());
-                        c.2.push(r.workspace.clone());
-                        c.3.push(r.doc.clone());
-                        c.4.push(r.updated_at);
+            // A transaction the server rolled back in full (a deadlock with
+            // another session, a serialization failure) runs again as it is.
+            let mut attempt = 0;
+            loop {
+                let r = async {
+                    let mut tx = pool.begin().await?;
+                    // First, so a lost lease writes nothing and a takeover waits for this commit.
+                    if let Some(f) = &fence {
+                        check_fence(&mut tx, &tables, f).await?;
                     }
-                    sqlx::query(sql(format!(
-                        "INSERT INTO {} (id, kind, workspace, doc, updated_at) \
-                         SELECT id, kind, ws, doc::jsonb, at FROM \
-                         UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::bigint[]) AS r(id, kind, ws, doc, at) \
-                         ON CONFLICT (id) DO UPDATE SET kind = excluded.kind, workspace = excluded.workspace, \
-                         doc = excluded.doc, updated_at = excluded.updated_at{}",
-                        tables.entities,
-                        if keep_vector { "" } else { ", embedded = false" }
-                    )))
-                    .bind(c.0)
-                    .bind(c.1)
-                    .bind(c.2)
-                    .bind(c.3)
-                    .bind(c.4)
-                    .execute(&mut *tx)
-                    .await?;
-                }
-            }
-            for chunk in reembed.chunks(CHUNK) {
-                sqlx::query(sql(format!("UPDATE {} SET embedded = false WHERE id = ANY($1) AND embedded", tables.entities)))
-                    .bind(chunk.to_vec())
-                    .execute(&mut *tx)
-                    .await?;
-            }
-            for chunk in put_l.chunks(CHUNK) {
-                let mut cols: (Vec<String>, Vec<String>, Vec<String>, Vec<String>) = Default::default();
-                for (s, r, d, doc) in chunk.iter().cloned() {
-                    cols.0.push(s);
-                    cols.1.push(r);
-                    cols.2.push(d);
-                    cols.3.push(doc);
-                }
-                sqlx::query(sql(format!(
-                    "INSERT INTO {} (src, rel, dst, doc) \
-                     SELECT s, r, d, doc::jsonb FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[]) AS x(s, r, d, doc) \
-                     ON CONFLICT (src, rel, dst) DO UPDATE SET doc = excluded.doc",
-                    tables.links
-                )))
-                .bind(cols.0)
-                .bind(cols.1)
-                .bind(cols.2)
-                .bind(cols.3)
-                .execute(&mut *tx)
-                .await?;
-            }
-            for chunk in events.chunks(CHUNK) {
-                let mut ids = Vec::new();
-                let mut tss = Vec::new();
-                let mut wss = Vec::new();
-                let mut actors = Vec::new();
-                let mut actions = Vec::new();
-                let mut targets: Vec<Option<String>> = Vec::new();
-                let mut docs = Vec::new();
-                for (id, ts, ws, actor, action, target, doc) in chunk.iter().cloned() {
-                    ids.push(id);
-                    tss.push(ts);
-                    wss.push(ws);
-                    actors.push(actor);
-                    actions.push(action);
-                    targets.push(target);
-                    docs.push(doc);
-                }
-                sqlx::query(sql(format!(
-                    "INSERT INTO {} (id, ts, workspace, actor, action, target, doc) \
-                     SELECT id, ts, ws, actor, action, target, doc::jsonb FROM \
-                     UNNEST($1::text[], $2::bigint[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[]) \
-                     AS e(id, ts, ws, actor, action, target, doc) ON CONFLICT (id) DO NOTHING",
-                    tables.events
-                )))
-                .bind(ids)
-                .bind(tss)
-                .bind(wss)
-                .bind(actors)
-                .bind(actions)
-                .bind(targets)
-                .bind(docs)
-                .execute(&mut *tx)
-                .await?;
-            }
-            // The commit about to be made (`seq + 1`) is known once the head
-            // is locked: versions carry it, so change records join them.
-            let change_seq = bumps.then_some(seq + 1);
-            for chunk in versions.chunks(CHUNK) {
-                let mut c: (Vec<String>, Vec<i64>, Vec<i64>, Vec<String>) = Default::default();
-                for (id, rev, ts, doc) in chunk.iter().cloned() {
-                    c.0.push(id);
-                    c.1.push(rev);
-                    c.2.push(ts);
-                    c.3.push(doc);
-                }
-                sqlx::query(sql(format!(
-                    "INSERT INTO {} (id, revision, ts, doc, change_seq) \
-                     SELECT id, rev, ts, doc::jsonb, $5::bigint FROM \
-                     UNNEST($1::text[], $2::bigint[], $3::bigint[], $4::text[]) \
-                     WITH ORDINALITY AS v(id, rev, ts, doc, n) ORDER BY n",
-                    tables.versions
-                )))
-                .bind(c.0)
-                .bind(c.1)
-                .bind(c.2)
-                .bind(c.3)
-                .bind(change_seq)
-                .execute(&mut *tx)
-                .await?;
-            }
-            for chunk in changes.chunks(CHUNK) {
-                let mut c: ChangeColumns = Default::default();
-                for r in chunk.iter().cloned() {
-                    c.0.push(r.n);
-                    c.1.push(r.ts);
-                    c.2.push(r.workspace);
-                    c.3.push(r.kind);
-                    c.4.push(r.op);
-                    c.5.push(r.target);
-                    c.6.push(r.doc);
-                }
-                sqlx::query(sql(format!(
-                    "INSERT INTO {} (seq, n, ts, workspace, kind, op, target, doc) \
-                     SELECT $1::bigint, n, ts, ws, kind, op, target, \
-                     jsonb_set(doc::jsonb, '{{cursor}}', to_jsonb(($1::bigint)::text || '.' || n::text)) FROM \
-                     UNNEST($2::int[], $3::bigint[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[]) \
-                     AS c(n, ts, ws, kind, op, target, doc)",
-                    tables.changes
-                )))
-                .bind(seq + 1)
-                .bind(c.0)
-                .bind(c.1)
-                .bind(c.2)
-                .bind(c.3)
-                .bind(c.4)
-                .bind(c.5)
-                .bind(c.6)
-                .execute(&mut *tx)
-                .await?;
-            }
-            for chunk in link_versions.chunks(CHUNK) {
-                let (mut src, mut rel, mut dst, mut ts, mut doc) =
-                    (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
-                for (a, b, c, t, d) in chunk.iter().cloned() {
-                    src.push(a);
-                    rel.push(b);
-                    dst.push(c);
-                    ts.push(t);
-                    doc.push(d);
-                }
-                sqlx::query(sql(format!(
-                    "INSERT INTO {} (src, rel, dst, ts, doc) \
-                     SELECT s, r, d, t, doc::jsonb FROM UNNEST($1::text[], $2::text[], $3::text[], $4::bigint[], $5::text[]) \
-                     WITH ORDINALITY AS v(s, r, d, t, doc, n) ORDER BY n",
-                    tables.link_versions
-                )))
-                .bind(src)
-                .bind(rel)
-                .bind(dst)
-                .bind(ts)
-                .bind(doc)
-                .execute(&mut *tx)
-                .await?;
-            }
-            for chunk in kv.chunks(CHUNK) {
-                let mut c: (Vec<String>, Vec<String>, Vec<String>) = Default::default();
-                for (n, k, v) in chunk.iter().cloned() {
-                    c.0.push(n);
-                    c.1.push(k);
-                    c.2.push(v);
-                }
-                sqlx::query(sql(format!(
-                    "INSERT INTO {} (ns, key, value, expires_at) \
-                     SELECT ns, key, value::jsonb, NULL FROM UNNEST($1::text[], $2::text[], $3::text[]) AS k(ns, key, value) \
-                     ON CONFLICT (ns, key) DO UPDATE SET value = excluded.value, expires_at = NULL",
-                    tables.kv
-                )))
-                .bind(c.0)
-                .bind(c.1)
-                .bind(c.2)
-                .execute(&mut *tx)
-                .await?;
-            }
-            if let Some(rows) = &outbox {
-                // Unique by construction: a duplicate fails the commit (Conflict).
-                insert_outbox(&mut tx, &tables, rows, false).await?;
-            }
-            if bumps {
-                seq += 1;
-                let mut rec = rec;
-                rec.seq = seq as u64;
-                sqlx::query(sql(format!("INSERT INTO {} (seq, ts, origin, doc) VALUES ($1, $2, $3, $4::jsonb)", tables.commits)))
-                    .bind(seq)
-                    .bind(rec.ts)
-                    .bind(&rec.origin)
-                    .bind(serde_json::to_string(&rec)?)
-                    .execute(&mut *tx)
-                    .await?;
-                sqlx::query(sql(format!("UPDATE {} SET seq = $1 WHERE id = 1", tables.head)))
-                    .bind(seq)
-                    .execute(&mut *tx)
-                    .await?;
-                if seq % 1000 == 0 {
-                    sqlx::query(sql(format!("DELETE FROM {} WHERE seq < $1", tables.commits)))
-                        .bind(seq - KEEP_COMMITS)
+                    // Runs settle only while they are still running: a run is
+                    // completed at most once.
+                    if let Some(doc) = &runs {
+                        let n = settle_runs(&mut tx, &tables, doc).await?;
+                        if n != run_ids.len() {
+                            return Err(settled(&run_ids.join(", ")).into());
+                        }
+                    }
+                    // Timers commit with what they wait for (a run in `retry` and its timer).
+                    for (name, delay, doc) in &timers {
+                        sqlx::query(sql(format!(
+                            "INSERT INTO {tm} (name, due_at, doc) VALUES ($1, {now} + $2, $3::jsonb) \
+                             ON CONFLICT (name) DO UPDATE SET due_at = EXCLUDED.due_at, doc = EXCLUDED.doc",
+                            tm = tables.timers,
+                            now = tables.now
+                        )))
+                        .bind(name)
+                        .bind(*delay)
+                        .bind(doc)
                         .execute(&mut *tx)
                         .await?;
+                    }
+                    let mut seq: i64 = 0;
+                    if bumps || min_writer.is_some() {
+                        seq = lock_head(&mut tx, &tables.head).await?;
+                        if bumps
+                            && let Some(expected) = expect
+                            && expected as i64 != seq
+                        {
+                            return Err(Error::Stale(format!("store is at commit {seq}, batch was staged at {expected}")).into());
+                        }
+                    }
+                    // The writer fence rises with the write that needs it, never falls.
+                    if let Some(v) = min_writer {
+                        sqlx::query(sql(format!("UPDATE {} SET min_writer = GREATEST(min_writer, $1) WHERE id = 1", tables.head)))
+                            .bind(v)
+                            .execute(&mut *tx)
+                            .await?;
+                    }
+                    for chunk in del_l.chunks(CHUNK) {
+                        let (s, r, d) = split3(chunk);
+                        sqlx::query(sql(format!(
+                            "DELETE FROM {} l USING UNNEST($1::text[], $2::text[], $3::text[]) AS k(src, rel, dst) \
+                             WHERE l.src = k.src AND l.rel = k.rel AND l.dst = k.dst",
+                            tables.links
+                        )))
+                        .bind(s)
+                        .bind(r)
+                        .bind(d)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+                    for chunk in del_e.chunks(CHUNK) {
+                        let ids = chunk.to_vec();
+                        sqlx::query(sql(format!("DELETE FROM {} WHERE id = ANY($1)", tables.entities)))
+                            .bind(&ids)
+                            .execute(&mut *tx)
+                            .await?;
+                        sqlx::query(sql(format!("DELETE FROM {} WHERE src = ANY($1) OR dst = ANY($1)", tables.links)))
+                            .bind(&ids)
+                            .execute(&mut *tx)
+                            .await?;
+                    }
+                    // Entities whose searchable text changed are marked for the
+                    // vectorizer; the others keep their vector, so an update that
+                    // touches no indexed column can stay a HOT update.
+                    for keep_vector in [false, true] {
+                        let rows: Vec<&EntityRow> = put_e.iter().filter(|r| r.keep_vector == keep_vector).collect();
+                        for chunk in rows.chunks(CHUNK) {
+                            let mut c: EntityColumns = Default::default();
+                            for r in chunk {
+                                c.0.push(r.id.clone());
+                                c.1.push(r.kind.clone());
+                                c.2.push(r.workspace.clone());
+                                c.3.push(r.doc.clone());
+                                c.4.push(r.updated_at);
+                            }
+                            sqlx::query(sql(format!(
+                                "INSERT INTO {} (id, kind, workspace, doc, updated_at) \
+                                 SELECT id, kind, ws, doc::jsonb, at FROM \
+                                 UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::bigint[]) AS r(id, kind, ws, doc, at) \
+                                 ON CONFLICT (id) DO UPDATE SET kind = excluded.kind, workspace = excluded.workspace, \
+                                 doc = excluded.doc, updated_at = excluded.updated_at{}",
+                                tables.entities,
+                                if keep_vector { "" } else { ", embedded = false" }
+                            )))
+                            .bind(c.0)
+                            .bind(c.1)
+                            .bind(c.2)
+                            .bind(c.3)
+                            .bind(c.4)
+                            .execute(&mut *tx)
+                            .await?;
+                        }
+                    }
+                    for chunk in reembed.chunks(CHUNK) {
+                        sqlx::query(sql(format!("UPDATE {} SET embedded = false WHERE id = ANY($1) AND embedded", tables.entities)))
+                            .bind(chunk.to_vec())
+                            .execute(&mut *tx)
+                            .await?;
+                    }
+                    for chunk in put_l.chunks(CHUNK) {
+                        let mut cols: (Vec<String>, Vec<String>, Vec<String>, Vec<String>) = Default::default();
+                        for (s, r, d, doc) in chunk.iter().cloned() {
+                            cols.0.push(s);
+                            cols.1.push(r);
+                            cols.2.push(d);
+                            cols.3.push(doc);
+                        }
+                        sqlx::query(sql(format!(
+                            "INSERT INTO {} (src, rel, dst, doc) \
+                             SELECT s, r, d, doc::jsonb FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[]) AS x(s, r, d, doc) \
+                             ON CONFLICT (src, rel, dst) DO UPDATE SET doc = excluded.doc",
+                            tables.links
+                        )))
+                        .bind(cols.0)
+                        .bind(cols.1)
+                        .bind(cols.2)
+                        .bind(cols.3)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+                    for chunk in events.chunks(CHUNK) {
+                        let mut ids = Vec::new();
+                        let mut tss = Vec::new();
+                        let mut wss = Vec::new();
+                        let mut actors = Vec::new();
+                        let mut actions = Vec::new();
+                        let mut targets: Vec<Option<String>> = Vec::new();
+                        let mut docs = Vec::new();
+                        for (id, ts, ws, actor, action, target, doc) in chunk.iter().cloned() {
+                            ids.push(id);
+                            tss.push(ts);
+                            wss.push(ws);
+                            actors.push(actor);
+                            actions.push(action);
+                            targets.push(target);
+                            docs.push(doc);
+                        }
+                        sqlx::query(sql(format!(
+                            "INSERT INTO {} (id, ts, workspace, actor, action, target, doc) \
+                             SELECT id, ts, ws, actor, action, target, doc::jsonb FROM \
+                             UNNEST($1::text[], $2::bigint[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[]) \
+                             AS e(id, ts, ws, actor, action, target, doc) ON CONFLICT (id) DO NOTHING",
+                            tables.events
+                        )))
+                        .bind(ids)
+                        .bind(tss)
+                        .bind(wss)
+                        .bind(actors)
+                        .bind(actions)
+                        .bind(targets)
+                        .bind(docs)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+                    // The commit about to be made (`seq + 1`) is known once the head
+                    // is locked: versions carry it, so change records join them.
+                    let change_seq = bumps.then_some(seq + 1);
+                    for chunk in versions.chunks(CHUNK) {
+                        let mut c: (Vec<String>, Vec<i64>, Vec<i64>, Vec<String>) = Default::default();
+                        for (id, rev, ts, doc) in chunk.iter().cloned() {
+                            c.0.push(id);
+                            c.1.push(rev);
+                            c.2.push(ts);
+                            c.3.push(doc);
+                        }
+                        sqlx::query(sql(format!(
+                            "INSERT INTO {} (id, revision, ts, doc, change_seq) \
+                             SELECT id, rev, ts, doc::jsonb, $5::bigint FROM \
+                             UNNEST($1::text[], $2::bigint[], $3::bigint[], $4::text[]) \
+                             WITH ORDINALITY AS v(id, rev, ts, doc, n) ORDER BY n",
+                            tables.versions
+                        )))
+                        .bind(c.0)
+                        .bind(c.1)
+                        .bind(c.2)
+                        .bind(c.3)
+                        .bind(change_seq)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+                    for chunk in changes.chunks(CHUNK) {
+                        let mut c: ChangeColumns = Default::default();
+                        for r in chunk.iter().cloned() {
+                            c.0.push(r.n);
+                            c.1.push(r.ts);
+                            c.2.push(r.workspace);
+                            c.3.push(r.kind);
+                            c.4.push(r.op);
+                            c.5.push(r.target);
+                            c.6.push(r.doc);
+                        }
+                        sqlx::query(sql(format!(
+                            "INSERT INTO {} (seq, n, ts, workspace, kind, op, target, doc) \
+                             SELECT $1::bigint, n, ts, ws, kind, op, target, \
+                             jsonb_set(doc::jsonb, '{{cursor}}', to_jsonb(($1::bigint)::text || '.' || n::text)) FROM \
+                             UNNEST($2::int[], $3::bigint[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[]) \
+                             AS c(n, ts, ws, kind, op, target, doc)",
+                            tables.changes
+                        )))
+                        .bind(seq + 1)
+                        .bind(c.0)
+                        .bind(c.1)
+                        .bind(c.2)
+                        .bind(c.3)
+                        .bind(c.4)
+                        .bind(c.5)
+                        .bind(c.6)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+                    for chunk in link_versions.chunks(CHUNK) {
+                        let (mut src, mut rel, mut dst, mut ts, mut doc) =
+                            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                        for (a, b, c, t, d) in chunk.iter().cloned() {
+                            src.push(a);
+                            rel.push(b);
+                            dst.push(c);
+                            ts.push(t);
+                            doc.push(d);
+                        }
+                        sqlx::query(sql(format!(
+                            "INSERT INTO {} (src, rel, dst, ts, doc) \
+                             SELECT s, r, d, t, doc::jsonb FROM UNNEST($1::text[], $2::text[], $3::text[], $4::bigint[], $5::text[]) \
+                             WITH ORDINALITY AS v(s, r, d, t, doc, n) ORDER BY n",
+                            tables.link_versions
+                        )))
+                        .bind(src)
+                        .bind(rel)
+                        .bind(dst)
+                        .bind(ts)
+                        .bind(doc)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+                    for chunk in kv.chunks(CHUNK) {
+                        let mut c: (Vec<String>, Vec<String>, Vec<String>) = Default::default();
+                        for (n, k, v) in chunk.iter().cloned() {
+                            c.0.push(n);
+                            c.1.push(k);
+                            c.2.push(v);
+                        }
+                        sqlx::query(sql(format!(
+                            "INSERT INTO {} (ns, key, value, expires_at) \
+                             SELECT ns, key, value::jsonb, NULL FROM UNNEST($1::text[], $2::text[], $3::text[]) AS k(ns, key, value) \
+                             ON CONFLICT (ns, key) DO UPDATE SET value = excluded.value, expires_at = NULL",
+                            tables.kv
+                        )))
+                        .bind(c.0)
+                        .bind(c.1)
+                        .bind(c.2)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+                    if let Some(rows) = &outbox {
+                        // Unique by construction: a duplicate fails the commit (Conflict).
+                        insert_outbox(&mut tx, &tables, rows, false).await?;
+                    }
+                    if bumps {
+                        seq += 1;
+                        let mut rec = rec.clone();
+                        rec.seq = seq as u64;
+                        sqlx::query(sql(format!("INSERT INTO {} (seq, ts, origin, doc) VALUES ($1, $2, $3, $4::jsonb)", tables.commits)))
+                            .bind(seq)
+                            .bind(rec.ts)
+                            .bind(&rec.origin)
+                            .bind(serde_json::to_string(&rec).map_err(Error::from)?)
+                            .execute(&mut *tx)
+                            .await?;
+                        sqlx::query(sql(format!("UPDATE {} SET seq = $1 WHERE id = 1", tables.head)))
+                            .bind(seq)
+                            .execute(&mut *tx)
+                            .await?;
+                        if seq % 1000 == 0 {
+                            sqlx::query(sql(format!("DELETE FROM {} WHERE seq < $1", tables.commits)))
+                                .bind(seq - KEEP_COMMITS)
+                                .execute(&mut *tx)
+                                .await?;
+                        }
+                        // Delivered to listeners when (and only if) the transaction commits.
+                        send_notice(&mut tx, &channel, json!({ "t": "c", "seq": seq, "o": rec.origin })).await?;
+                    }
+                    if let Some((sys, chan, tenant, delay)) = &wake {
+                        bump_wake(&mut tx, sys, chan, tenant, *delay).await?;
+                    }
+                    tx.commit().await?;
+                    Ok::<u64, TxError>(seq as u64)
                 }
-                // Delivered to listeners when (and only if) the transaction commits.
-                send_notice(&mut tx, &channel, json!({ "t": "c", "seq": seq, "o": rec.origin })).await?;
+                .await;
+                match r {
+                    Err(TxError::RolledBack(_)) if attempt < WRITE_RETRIES => {
+                        attempt += 1;
+                        tokio::time::sleep(Duration::from_millis(5 << attempt)).await;
+                    }
+                    r => return r.map_err(Error::from),
+                }
             }
-            if let Some((sys, chan, tenant, delay)) = &wake {
-                bump_wake(&mut tx, sys, chan, tenant, *delay).await?;
-            }
-            tx.commit().await?;
-            Ok(seq as u64)
         })
     }
 
@@ -3029,9 +3085,12 @@ impl Store for PgStore {
         if pending > 0 {
             loop {
                 let t = te.clone();
-                let (c, docs) = step(self, conn, move |mut c| async move {
-                    let r = sqlx::query_scalar::<_, String>(sql(format!(
-                        "SELECT doc::text FROM {t} WHERE NOT embedded ORDER BY id LIMIT {CHUNK}"
+                // Each document comes with its row version (`xmin`), so a row
+                // a writer rewrites while it is being embedded is not given
+                // the vector of its old text.
+                let (c, rows) = step(self, conn, move |mut c| async move {
+                    let r = sqlx::query_as::<_, (String, String)>(sql(format!(
+                        "SELECT xmin::text, doc::text FROM {t} WHERE NOT embedded ORDER BY id LIMIT {CHUNK}"
                     )))
                     .fetch_all(&mut *c)
                     .await
@@ -3039,9 +3098,10 @@ impl Store for PgStore {
                     (c, r)
                 })?;
                 conn = c;
-                if docs.is_empty() {
+                if rows.is_empty() {
                     break;
                 }
+                let (toks, docs): (Vec<String>, Vec<String>) = rows.into_iter().unzip();
                 let entities: Vec<Entity> = match docs.iter().map(|d| parse(d)).collect::<Result<_>>() {
                     Ok(e) => e,
                     Err(e) => {
@@ -3057,21 +3117,38 @@ impl Store for PgStore {
                 let ids: Vec<String> = entities.iter().map(|e| e.id.clone()).collect();
                 let embs: Vec<Option<String>> =
                     (0..ids.len()).map(|i| vectors.get(i).and_then(|v| v.as_deref().map(halfvec_text))).collect();
-                done += ids.len();
                 let (t, v) = (te.clone(), v.clone());
-                conn = step(self, conn, move |mut c| async move {
+                // The rows are locked in id order and a row a writer holds is
+                // skipped, never waited for: the backfill takes no lock that
+                // orders it with writes, so waiting could close a cycle with
+                // a write that locks the same rows in another order (a
+                // deadlock that fails the write). A row whose version changed
+                // since it was read is skipped too; both stay pending.
+                let (c, updated) = step(self, conn, move |mut c| async move {
                     let r = sqlx::query(sql(format!(
                         "UPDATE {t} e SET embedding = x.emb::{v}.halfvec, embedded = true \
-                         FROM UNNEST($1::text[], $2::text[]) AS x(id, emb) WHERE e.id = x.id"
+                         FROM (SELECT l.id, u.emb FROM {t} l \
+                         JOIN UNNEST($1::text[], $2::text[], $3::text[]) AS u(id, emb, tok) \
+                         ON l.id = u.id AND l.xmin::text = u.tok \
+                         WHERE NOT l.embedded ORDER BY l.id FOR UPDATE OF l SKIP LOCKED) x \
+                         WHERE e.id = x.id"
                     )))
                     .bind(ids)
                     .bind(embs)
+                    .bind(toks)
                     .execute(&mut *c)
                     .await
                     .map_err(Error::from);
-                    (c, r.map(|_| ()))
-                })?
-                .0;
+                    (c, r.map(|r| r.rows_affected()))
+                })?;
+                conn = c;
+                done += updated as usize;
+                // Nothing could be written: every row left is held by a
+                // writer or was just rewritten. Reading them again would
+                // spin; the writer's commit wakes the vectorizer instead.
+                if updated == 0 {
+                    break;
+                }
             }
         }
         // Builds the index after a large backfill, and repairs one a crashed
@@ -3494,6 +3571,23 @@ mod tests {
             drop(c);
             pool.close().await;
         });
+    }
+
+    /// A deadlock or a serialization failure rolled the whole transaction
+    /// back, so `write` runs it again; other failures are reported as they
+    /// were, and one that outlives the retries keeps its storage class.
+    #[test]
+    fn deadlocks_and_serialization_failures_are_the_only_rolled_back_writes() {
+        use super::{TxError, rolled_back};
+        use crate::Error;
+        use crate::sqlx;
+        assert!(rolled_back(Some("40P01")) && rolled_back(Some("40001")));
+        for c in [Some("23505"), Some("40002"), Some("08006"), None] {
+            assert!(!rolled_back(c), "{c:?}");
+        }
+        assert!(matches!(TxError::from(sqlx::Error::PoolTimedOut), TxError::Failed(Error::Unavailable(_))));
+        assert!(matches!(TxError::from(Error::Stale("moved".into())), TxError::Failed(Error::Stale(_))));
+        assert!(matches!(Error::from(TxError::from(sqlx::Error::RowNotFound)), Error::Storage(_)));
     }
 
     #[test]

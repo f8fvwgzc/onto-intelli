@@ -1356,6 +1356,60 @@ fn undo_is_not_judged_by_the_new_rules() {
     assert_eq!(undone[0].intent.as_deref(), Some("action.undo"));
 }
 
+const DERIVED: &str = r#"
+[object_types.note]
+
+[link_types.derived_from]
+provenance = true
+properties.why = { type = "string", required = true }
+
+[action_types.drop]
+parameters.note = { type = "entity", kinds = ["note"], required = true }
+
+[[action_types.drop.effects]]
+delete = "{note}"
+"#;
+
+/// The `derived_from` links `o` holds, with their properties.
+fn derived_links(o: &Ontology) -> Vec<(String, String, Map<String, Value>)> {
+    o.read(|g, _| {
+        let links = g.links().filter(|l| l.rel == "derived_from");
+        links.map(|l| (l.from.clone(), l.to.clone(), l.props.clone())).collect()
+    })
+}
+
+#[test]
+fn an_undo_restores_only_the_provenance_edges_that_were_stored() {
+    let note = |key: &str, from: Option<&str>| Entity {
+        provenance: from.map(|f| Provenance { derived_from: vec![f.into()], ..Default::default() }),
+        ..stored("note", key, json!({}))
+    };
+    let drop_a = |o: &Ontology| {
+        let params = json!({ "note": "note:a" }).as_object().cloned().unwrap();
+        let confirmed = ApplyOptions { confirm: true, ..Default::default() };
+        let r = o.apply_action(&ctx(), "drop", &params, confirmed).unwrap();
+        assert_eq!(r.status, "applied", "{:?}", r.reason);
+        o.undo_action(&ctx(), &r.id, false).unwrap();
+    };
+    // A write that names provenance gets no edge when the link type
+    // requires a property, and the undo of a delete invents none.
+    let o = Ontology::in_memory(Schema::from_toml(DERIVED).unwrap());
+    o.upsert(&ctx(), EntityInput::new("note", "src", "Source")).unwrap();
+    let provenance = Provenance { derived_from: vec!["note:src".into()], ..Default::default() };
+    o.upsert(&ctx(), EntityInput { provenance: Some(provenance), ..EntityInput::new("note", "a", "A") }).unwrap();
+    assert!(derived_links(&o).is_empty());
+    drop_a(&o);
+    assert!(o.get(&admin(), "note:a").is_ok(), "the undo restored the note");
+    assert!(derived_links(&o).is_empty(), "the undo wrote an edge that was never stored");
+    // A legacy edge stored without its property comes back as it was (D6).
+    let legacy = stored_link("note:a", "derived_from", "note:src", json!({}));
+    let o = legacy_world(DERIVED, vec![note("src", None), note("a", Some("note:src"))], vec![legacy]);
+    assert_eq!(derived_links(&o).len(), 1);
+    drop_a(&o);
+    assert!(o.get(&admin(), "note:a").is_ok(), "the undo restored the note");
+    assert_eq!(derived_links(&o), vec![("note:a".into(), "note:src".into(), Map::new())]);
+}
+
 #[test]
 fn schema_migrations_are_not_judged_by_the_new_rules() {
     let o = replayed_world(Vec::new());

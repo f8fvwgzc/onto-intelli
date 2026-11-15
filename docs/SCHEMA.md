@@ -51,7 +51,7 @@ lets an admin apply a change that touches locked definitions ([Locks](#locks)).
 | `rename_object_type` | `from`, `to` | rewrites references; entity ids move from `from:key` to `to:key` and the old ids redirect |
 | `put_property` | `object_type`, `name`, `def`, `migrations?` | `def`: `type` (string, text, int, float, bool, timestamp, date, enum, list, json), `required`, `values`, `searchable`, `description`, `pattern`, `max_length`, `min`, `max`, `items` |
 | `delete_property` | `object_type`, `name`, `migrations?` | |
-| `rename_property` | `object_type`, `from`, `to` | moves the values |
+| `rename_property` | `object_type`, `from`, `to` | moves the values; refused onto a name the type already has through an ancestor or an interface, or that a subtype declares (the moved values would overwrite the values held there) |
 | `put_link_type` | `name`, `def`, `migrations?` | `from`/`to` kinds or interfaces (empty means any), `inverse`, `cardinality` (`many`/`one`), `dependency`, `symmetric`, `transitive`, `provenance`, `weight`, `label`, `backing` (a join table), `properties`, `closed`, `card`, `inverse_card`, `instruction` |
 | `delete_link_type` | `name`, `migrations?` | drops the glossary words that named it or its inverse (unless another link type keeps the name) |
 | `rename_link_type` | `from`, `to` | moves links; rewrites rules, interfaces, glossary, constraints, metrics, actions |
@@ -94,8 +94,8 @@ any of them raises the store's writer version ([STORAGE.md](STORAGE.md#upgrades-
 | link type | `closed = true` | refuse link properties the link type does not declare |
 | link type | `card`, `inverse_card` | how many links of the type one source (`card`) or one target (`inverse_card`) may have, written `"0..1"`, `"1.."`, `"2..5"` or `"1"` (exactly one). A minimum above 0 needs `from` (or `to`), and is refused when a kind of that end (or a subtype of one, or an implementer of an interface it names) is synced from a table (`backing.sync = true`), because sync creates those objects without the link; a link type that has a `backing`, or that a `backing.links` entry names, declares neither `card` nor `inverse_card` (sync writes those links on a later pass, and a maximum would fail a sync chunk); with `cardinality = "one"` the maximum is absent or 1 and the minimum at most 1; a symmetric link type takes `card` only: its minimum still needs a non-empty `from`, and is refused when a synced kind sits at either end |
 
-Every write is judged by these declarations, on what it changes (TYPED.md
-D3). An upsert or patch is judged once `fill_only` and `replace` are merged:
+Every write is judged by these declarations, on what it changes
+([design/TYPED.md](design/TYPED.md) D3). An upsert or patch is judged once `fill_only` and `replace` are merged:
 every property of an object it creates, and on an update the properties
 whose value differs from the stored object. A value re-sent as it is stored
 is not judged, even when a rule declared later refuses it, and neither is
@@ -141,7 +141,7 @@ be the target of too many belongs_to links").
 
 Writes that move or restore stored data (schema migrations, action undo,
 entity merge) skip these rules and still pass every older check, so data
-stored before a rule was declared does not block them (TYPED.md D6). The plan judges
+stored before a rule was declared does not block them ([design/TYPED.md](design/TYPED.md) D6). The plan judges
 what a migration writes instead: a `set_default` value against the
 definition of every kind it lands in (a supertype or interface selector
 reaches stricter subtypes), `convert` output likewise, and the values a
@@ -232,7 +232,17 @@ the data, so that change's `acknowledge` accepts it. An issue under a rule
 that tightens goes with the change that alters that rule: the put that
 changes `closed`, `unique`, `extends` or `implements` of a type in the
 kind's chain (or the properties a closed kind declares), not an earlier put
-that only edits a description.
+that only edits a description. A value that no longer fits goes with the
+change that alters that property's definition for the kind (a property
+change on a type of its chain, or a put of a type or interface above it
+whose own definition of the property differs, or that moves the kind).
+A value that only a typed rule (`min`, `max`, `items`, `date`) refuses,
+under a definition of the property the change leaves as it was, was stored
+before that rule (an undo or a merge restores such values, D6): it breaks
+nothing, and the plan warns with a count ("1 service entities hold values
+of replicas that are not int of at least 1; they were stored before that
+rule (set_default, convert or drop_values would fix them)"), which one of
+those migrations still resolves.
 
 The migration itself is replayed without the enforced rules, so the plan
 also checks what the migration does under rules that stay: objects a
@@ -256,7 +266,15 @@ person", "opens closed type vendor", "loosens card of owns from 0..2 to
 0..5", "lowers min of person.age from 0 to -5") and the plan's risk is at
 least `medium` (also "widens items of person.scores from int to float",
 "widens person.born from date to string", "makes link property since of
-owns optional"). `rename_property` renames the property in the `unique`
+owns optional", "widens link member_of.role from enum to string", "adds
+values guest to link member_of.role", "drops pattern of link
+member_of.code", "drops max_length 3 of link member_of.code"). A loosening
+that reaches a kind through its chain is named on the kind where it starts:
+a subtype's override of a stricter inherited or interface definition, a
+move to a looser parent, a dropped override ("drops min 0 of person.age"
+for a `person` that overrides `party.age`), and a kind that leaves the
+scope of a unique tuple its old parent keeps ("takes admin_account out of
+unique (email) of account", on the change that moves it). `rename_property` renames the property in the `unique`
 tuples of its type and of the subtypes that inherit it; `delete_property`
 drops the tuples that name it, with a warning for each one (a tuple that
 another one still implies is not a loosening). A plan stored in a proposal
@@ -271,7 +289,12 @@ and risk reasons, for the error a failed approval stores and for its
 they may read; a stored error says only that the migration's dry run
 failed, or that a retype's new id exists, without the ids and values the
 approver's error quotes), and for the overridden lock violations a
-`schema.change` audit event records. A stored plan holds no samples,
+`schema.change` audit event records. The live texts follow the same rule:
+the error of a migration's dry run quotes stored values only to a planner,
+proposer or approver who may read every object the migration writes
+(otherwise "migration does not validate (its error names objects you may
+not read)"), and a retype onto an existing id names both ids only to one
+who may read both. A stored plan holds no samples,
 neither the issues' nor the changes' (`changes[].sample`): each reader of
 an open proposal gets the samples they may read, and a plan names only
 objects its planner may read.
@@ -432,7 +455,7 @@ properties = [
 | `id` | a stable id for results and feedback (default `<shape>/<index>`) |
 | `min_count`, `max_count` | how many values the path reaches |
 | `class` | every linked entity is of this kind, a subtype, an implementer of this interface, or (with `inferred`) of this derived class |
-| `datatype` | a property type (`string`, `int`, `float`, `bool`, `timestamp`, ...) |
+| `datatype` | a property type (`string`, `int`, `float`, `bool`, `timestamp`, ...); `date` is a typed declaration and raises the store's writer version ([STORAGE.md](STORAGE.md#upgrades-and-rollbacks)) |
 | `in`, `has_value` | allowed values; a value that must be present |
 | `pattern`, `min_length`, `max_length` | text constraints (a regular expression of at most 1,024 bytes) |
 | `min_value`, `max_value` | numeric bounds |

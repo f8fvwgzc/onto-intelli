@@ -1814,13 +1814,14 @@ impl Ontology {
                     for (rel, target) in edges {
                         // The edge carries no properties: a provenance link type
                         // that requires some gets no edge, rather than failing
-                        // the write that names its provenance.
-                        let ok =
-                            schema.link_type(rel).is_some_and(|lt| st.replay || lt.check_props(&Map::new()).is_ok())
-                                && st.entity(target).is_some_and(|t| {
-                                    st.entity(&id)
-                                        .is_some_and(|me| schema.validate_link(&me.kind, rel, &t.kind, strict).is_ok())
-                                });
+                        // the write that names its provenance. A replay too: an
+                        // edge that was stored comes back through its own link
+                        // mutation, with its stored properties (D6).
+                        let ok = schema.link_type(rel).is_some_and(|lt| lt.check_props(&Map::new()).is_ok())
+                            && st.entity(target).is_some_and(|t| {
+                                st.entity(&id)
+                                    .is_some_and(|me| schema.validate_link(&me.kind, rel, &t.kind, strict).is_ok())
+                            });
                         if ok {
                             events.extend(self.stage_link(
                                 schema,

@@ -57,9 +57,11 @@ type = "date"
 ```
 
 A few limits keep these rules off data that sync writes. A type synced from
-a table (`backing.sync = true`) may not declare `unique`. A link type with a
-`backing` declares no `card` or `inverse_card`. A minimum above 0 is refused
-when the kind at that end is synced. `[object_types.x.constraints] unique`
+a table (`backing.sync = true`), or one with a synced subtype, may not
+declare `unique`. A link type with a `backing`, or one that a
+`backing.links` entry names, declares no `card` or `inverse_card`. A
+minimum above 0 is refused when a kind at that end, or a subtype of it (or
+an implementer of an interface it names), is synced. `[object_types.x.constraints] unique`
 is different from the type-level `unique`: the quality report only measures
 it, and nothing refuses a write over it.
 
@@ -137,7 +139,10 @@ closed parent becomes closed). Each break needs a migration:
 
 An acknowledged issue stays in the data. The plan warns with its count, and
 the rule binds new writes. A bare `acknowledge` (no `check`) accepts none of
-these issues. Removing or loosening a declaration breaks nothing, but the
+these issues. A value stored before a `min`, `max`, `items` or `date` rule
+that the change leaves as it was (an undo or a merge restores such values)
+breaks nothing: the plan warns with its count, and a later change to the
+type is not blocked by it. Removing or loosening a declaration breaks nothing, but the
 plan names it ("drops unique (email) of person", "opens closed type vendor")
 and its risk is at least `medium`.
 
@@ -149,9 +154,15 @@ stored data is not checked. Every replica must run the same files.
 
 This build writes as writer version 2. The first commit that stores a schema
 using any typed declaration raises the store's minimum writer version to 2.
-An older build then refuses to write, instead of writing past rules it does
-not judge. Upgrade every replica before the first typed declaration. Rolling
-back takes a schema change and one manual SQL statement:
+A shape property's `datatype = "date"` counts too, and so does a stored
+change set whose `acknowledge` names a `check`. An older build then refuses
+to write, instead of writing past rules it does not judge. Upgrade every
+replica before the first typed declaration. Rolling back takes a schema
+change, an edit of the schema files the older build loads (it refuses to
+start on `date`, typed fields, `.onto` layers or `builtin:code-graph`), and
+one manual SQL statement. In `schema_mode = "config"` the file edit
+replaces the schema change, and this build must start once on the edited
+files before the older one can open the tenant:
 [STORAGE.md](STORAGE.md#upgrades-and-rollbacks).
 
 ## The schema language (`.onto`)

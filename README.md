@@ -239,7 +239,8 @@ What Genie does not offer:
 
 Tools: `ask`, `search`, `get_entity`, `neighbors`, `find_data`, `join_path`, `trusted_metric`,
 `authority`, `learned_facts`, `find_entities`, `explain_blockers`, `impact`, `dependencies`,
-`critical_path`, `metric`, `history`, `changes`, `experts`, `data_quality`, `what_if`,
+`critical_path`, `metric`, `history`, `changes`, `poll_changes`, `list_automations`,
+`automation_runs`, `test_automation`, `experts`, `data_quality`, `what_if`,
 `list_actions`, `plan_action`, `get_schema`, `render_schema`, `plan_schema_change`, `propose_schema_change`,
 `list_proposals`, `get_proposal`, `draft_ontology`, `refine_ontology`, `advise_ontology`,
 `propose_ontology`, `object_types`, `explore_objects`, `query_inferred`, `explain_fact`,

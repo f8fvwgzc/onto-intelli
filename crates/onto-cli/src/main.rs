@@ -963,6 +963,21 @@ fn print_receipt(st: &Style, r: &Value) {
     }
 }
 
+/// What `onto schema render` prints: the live document `schema.get` serves,
+/// rendered here, so the CLI has no byte limit by default (the action's is
+/// 32 KiB).
+async fn render_live_schema(
+    be: &Backend,
+    options: &onto_intelli::core::dsl::RenderOptions,
+) -> Result<onto_intelli::core::dsl::Rendered> {
+    let mut doc = be.call("schema.get", json!({})).await?;
+    if let Some(m) = doc.as_object_mut() {
+        m.remove("schema_version");
+    }
+    let schema = onto_intelli::Schema::from_json(doc)?;
+    onto_intelli::core::dsl::render(&schema, options)
+}
+
 // ── backend: local engine or remote server ────────────────────────────
 
 enum Backend {
@@ -2318,14 +2333,7 @@ async fn run(cli: Cli, st: &Style) -> Result<()> {
                 }
                 SchemaCmd::Status => print_json(&be.call("schema.status", json!({})).await?),
                 SchemaCmd::Render { format, kinds, max_bytes } => {
-                    // Rendered here from the live document, so the CLI has no
-                    // byte limit by default (the action's is 32 KiB).
-                    let mut doc = be.call("schema.get", json!({})).await?;
-                    if let Some(m) = doc.as_object_mut() {
-                        m.remove("schema_version");
-                    }
-                    let schema = onto_intelli::Schema::from_json(doc)?;
-                    let r = onto_intelli::core::dsl::render(&schema, &render_options(format, kinds, *max_bytes))?;
+                    let r = render_live_schema(&be, &render_options(format, kinds, *max_bytes)).await?;
                     if *as_json {
                         print_json(&serde_json::to_value(&r)?)
                     } else {
@@ -3626,6 +3634,53 @@ mod tests {
         assert_eq!(opts, onto_intelli::core::dsl::RenderOptions::default(), "the library's defaults");
         assert!(render_args(&["--format", "terse"]).is_none(), "an unknown format is refused");
         assert!(render_args(&["--max-bytes", "-1"]).is_none(), "a negative bound is refused");
+    }
+
+    /// The CLI renders what `schema.get` serves: the action's rendering
+    /// under the same bound, and the whole schema with no bound.
+    #[tokio::test]
+    async fn schema_render_renders_the_live_document_like_the_action() {
+        use onto_intelli::core::dsl::{RenderOptions, render};
+        let mut cfg = super::Config::in_memory();
+        cfg.engine.default_workspace = "acme".into();
+        let intelli = super::Intelli::open(cfg).await.unwrap();
+        super::seed::load_demo(&intelli, "acme").await.unwrap();
+        for principal in [super::Principal::admin("lead"), super::Principal::viewer("v", "acme")] {
+            let be = super::Backend::Local { intelli: intelli.clone(), principal };
+            let whole = super::render_live_schema(&be, &RenderOptions::default()).await.unwrap();
+            let library = render(&intelli.ontology().schema(), &RenderOptions::default()).unwrap();
+            assert_eq!(whole, library, "the active schema, with no byte limit");
+            let bounded = RenderOptions { max_bytes: Some(2048), ..Default::default() };
+            let r = super::render_live_schema(&be, &bounded).await.unwrap();
+            let action = be.call("schema.render", serde_json::json!({ "max_bytes": 2048 })).await.unwrap();
+            assert_eq!(serde_json::to_value(&r).unwrap(), action, "the action gives the same");
+            assert!(r.truncated && whole.text.starts_with(&r.text));
+        }
+    }
+
+    /// Every `onto` command the lge contract (docs/CODE_GRAPH.md) shows parses,
+    /// and every flag it names on its own is one `onto ingest` takes.
+    #[test]
+    fn the_lge_contract_names_only_commands_and_ingest_flags_the_cli_takes() {
+        use clap::Parser;
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/CODE_GRAPH.md");
+        let doc = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        let spans: Vec<&str> = doc.split('`').skip(1).step_by(2).collect();
+        // A command with arguments (a bare `onto ingest` only names the command).
+        let commands: Vec<&str> =
+            spans.iter().copied().filter(|s| s.starts_with("onto ") && s.split_whitespace().count() > 2).collect();
+        assert!(commands.iter().any(|c| c.starts_with("onto ingest")), "{commands:?}");
+        for c in &commands {
+            assert!(super::Cli::try_parse_from(c.split_whitespace()).is_ok(), "the contract shows {c}, which fails");
+        }
+        let flags: Vec<&str> = spans.iter().copied().filter(|s| s.starts_with("--")).collect();
+        assert!(flags.contains(&"--async"), "{flags:?}");
+        for flag in flags {
+            let parsed = super::Cli::try_parse_from(["onto", "ingest", "shop.jsonl", "--source", "lge", flag]);
+            assert!(parsed.is_ok(), "the contract names {flag}, which ingest refuses");
+        }
+        let cli = super::Cli::try_parse_from(["onto", "ingest", "shop.jsonl", "--source", "lge", "--async"]).unwrap();
+        assert!(matches!(cli.command, super::Command::Ingest { background: true, ref source, .. } if source == "lge"));
     }
 
     #[test]

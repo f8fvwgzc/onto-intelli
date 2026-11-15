@@ -332,3 +332,21 @@ async fn automation_tools_are_reads_in_their_profiles() {
     let r = call(&mcp, "test_automation", json!({ "name": "nope", "id": "task:1" })).await;
     assert_eq!(r["result"]["isError"], true, "{r}");
 }
+
+/// The README's "Tools:" paragraph lists every tool the full profile offers,
+/// and nothing else.
+#[test]
+fn the_readme_lists_every_tool() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../README.md");
+    let readme = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let start = readme.find("\nTools: ").expect("a Tools: paragraph in the README");
+    let paragraph = readme[start..].split("\n\n").next().unwrap_or_default();
+    // The tool names are the code spans before the first sentence after the list.
+    let list = paragraph.split("only ever file a proposal").next().unwrap_or_default();
+    let listed: BTreeSet<&str> =
+        list.split('`').skip(1).step_by(2).filter(|s| s.chars().all(|c| c.is_ascii_lowercase() || c == '_')).collect();
+    let tools: BTreeSet<&str> = tool_names().into_iter().collect();
+    let missing: Vec<&&str> = tools.difference(&listed).collect();
+    let unknown: Vec<&&str> = listed.difference(&tools).collect();
+    assert!(missing.is_empty() && unknown.is_empty(), "missing from the README: {missing:?}; not tools: {unknown:?}");
+}

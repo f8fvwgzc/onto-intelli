@@ -234,6 +234,122 @@ fn bulk_imports_get_their_vectors_on_open() {
     assert_eq!(o.backfill_vectors().unwrap(), 0, "nothing left to do");
 }
 
+/// An issue as a bulk import would store it.
+fn issue(i: usize, title: &str) -> onto_core::Entity {
+    serde_json::from_value(json!({ "id": format!("issue:{i}"), "kind": "issue", "workspace": "acme", "title": title }))
+        .unwrap()
+}
+
+/// An embedder that gives every entity no vector (the row still counts as embedded).
+fn no_vectors(entities: &[onto_core::Entity]) -> Vec<Option<Vec<i8>>> {
+    vec![None; entities.len()]
+}
+
+/// The vector backfill takes no lock that orders it with writes, so it may
+/// never wait for a row a writer holds: waiting could close a cycle with a
+/// write that locks the same rows in another order, and the server would
+/// fail one of the two (a deadlock). A held row is skipped and stays
+/// pending; the others are embedded at once.
+#[test]
+fn the_vector_backfill_skips_a_row_a_writer_holds_instead_of_waiting_for_it() {
+    use onto_core::sqlx::{AssertSqlSafe, PgPool, raw_sql};
+    use onto_core::store::Store;
+    let Some(pg) = common::TestTenant::new("bf_skip") else { return };
+    let store = pg.store();
+    store.bulk_import(&(0..10).map(|i| issue(i, &format!("Chore {i}"))).collect::<Vec<_>>(), &[]).unwrap();
+    let schema = store.schema_name().to_string();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let pool = rt.block_on(PgPool::connect(&pg.url)).unwrap();
+    let mut tx = rt.block_on(pool.begin()).unwrap();
+    let lock = format!("SELECT 1 FROM \"{schema}\".entities WHERE id = 'issue:3' FOR UPDATE");
+    rt.block_on(raw_sql(AssertSqlSafe(lock)).execute(&mut *tx)).unwrap();
+    let (sent, done) = std::sync::mpsc::channel();
+    let first = std::thread::scope(|s| {
+        s.spawn(|| {
+            let _ = sent.send(store.backfill_vectors(&no_vectors));
+        });
+        let r = done.recv_timeout(Duration::from_secs(10));
+        // Released either way, so a backfill that waits for it can finish.
+        rt.block_on(tx.rollback()).unwrap();
+        r
+    });
+    let first = first.expect("the backfill waited for a row a writer holds").unwrap();
+    assert_eq!(first, 9, "every row but the held one is embedded");
+    assert!(store.vectors_pending().unwrap(), "the held row is still pending");
+    assert_eq!(store.backfill_vectors(&no_vectors).unwrap(), 1, "the next pass embeds it");
+    assert!(!store.vectors_pending().unwrap());
+}
+
+/// A row a writer rewrites between the backfill's read and its write is not
+/// marked embedded with the vector of its old text: it stays pending, and
+/// the next pass embeds the new text.
+#[test]
+fn a_document_rewritten_while_it_is_embedded_keeps_no_vector_of_its_old_text() {
+    use onto_core::store::{Store, WriteBatch};
+    let Some(pg) = common::TestTenant::new("bf_stale") else { return };
+    let (store, writer) = (pg.store(), pg.store());
+    store.bulk_import(&[issue(1, "Alpha")], &[]).unwrap();
+    let seen = std::cell::RefCell::new(Vec::<String>::new());
+    let embed = |entities: &[onto_core::Entity]| {
+        if seen.borrow().is_empty() {
+            let mut e = entities[0].clone();
+            e.title = "Beta".into();
+            writer.write(&WriteBatch { put_entities: vec![e], ..Default::default() }).unwrap();
+        }
+        seen.borrow_mut().extend(entities.iter().map(|e| e.title.clone()));
+        no_vectors(entities)
+    };
+    assert_eq!(store.backfill_vectors(&embed).unwrap(), 0, "the old text's vector is not stored");
+    assert!(store.vectors_pending().unwrap(), "the rewritten row is still pending");
+    assert_eq!(store.backfill_vectors(&embed).unwrap(), 1);
+    assert_eq!(*seen.borrow(), ["Alpha", "Beta"], "the second pass embedded the new text");
+    assert!(!store.vectors_pending().unwrap());
+}
+
+/// Writes that upsert and delete thousands of rows in a shuffled order run
+/// while the backfill embeds the same rows, and neither ever fails.
+#[test]
+fn writes_and_the_vector_backfill_over_the_same_rows_never_deadlock() {
+    use onto_core::store::{Store, WriteBatch};
+    let Some(pg) = common::TestTenant::new("bf_race") else { return };
+    let (store, writer) = (pg.store(), pg.store());
+    let n = 3_000;
+    store.bulk_import(&(0..n).map(|i| issue(i, "Round start")).collect::<Vec<_>>(), &[]).unwrap();
+    for round in 0..6 {
+        // 7919 is prime to n, so this is a permutation of 0..n.
+        let order: Vec<usize> = (0..n).map(|i| (i * 7919 + round * 104_729) % n).collect();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let backfill = s.spawn(|| {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) || store.vectors_pending().unwrap() {
+                    let done =
+                        store.backfill_vectors(&no_vectors).unwrap_or_else(|e| panic!("round {round}: backfill: {e}"));
+                    if done == 0 {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                }
+            });
+            let put: Vec<onto_core::Entity> = order.iter().map(|&i| issue(i, &format!("Round {round}"))).collect();
+            writer
+                .write(&WriteBatch { put_entities: put, ..Default::default() })
+                .unwrap_or_else(|e| panic!("round {round}: upsert: {e}"));
+            if round % 2 == 1 {
+                let del: Vec<String> = order.iter().take(n / 3).map(|i| format!("issue:{i}")).collect();
+                writer
+                    .write(&WriteBatch { del_entities: del, ..Default::default() })
+                    .unwrap_or_else(|e| panic!("round {round}: delete: {e}"));
+                let back: Vec<onto_core::Entity> = order.iter().take(n / 3).map(|&i| issue(i, "Back")).collect();
+                writer
+                    .write(&WriteBatch { put_entities: back, ..Default::default() })
+                    .unwrap_or_else(|e| panic!("round {round}: re-create: {e}"));
+            }
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            backfill.join().unwrap();
+        });
+    }
+    assert!(!store.vectors_pending().unwrap());
+}
+
 #[test]
 fn history_is_append_only() {
     let Some(pg) = common::TestTenant::new("append") else { return };

@@ -517,9 +517,21 @@ fn the_contract_document_shows_lines_the_engine_accepts() {
     for kind in names_in(&t, "object_types") {
         assert!(doc.contains(&format!("`{kind}`")), "{kind}");
     }
+    // Every pattern the package declares is stated in the document as it is
+    // written: an exporter that follows the document is refused by none.
+    for (kind, def) in t["object_types"].as_table().unwrap() {
+        for (prop, p) in def["properties"].as_table().unwrap() {
+            if let Some(pattern) = p.get("pattern").and_then(|v| v.as_str()) {
+                assert!(doc.contains(&format!("`{pattern}`")), "{kind}.{prop}: {pattern}");
+            }
+        }
+    }
+    // The route is lge's normalized one, and the document says so.
+    assert!(doc.contains("as lge normalizes it") && !doc.contains("as the router declares it"));
     // Every golden id the document gives is what the recipe computes.
     for (kind, parts, want) in [
         ("code_component", &["shop", "."][..], "code_component:shop.%2E"),
+        ("api_endpoint", &["shop", "GET", "/v1/orders/{}"][..], "api_endpoint:shop.GET./v1/orders/{}"),
         (
             "api_endpoint",
             &["shop", "GET", "/v1/rates/{from}>{to}.json"][..],

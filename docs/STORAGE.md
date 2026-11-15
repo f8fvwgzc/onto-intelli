@@ -140,7 +140,8 @@ Rolling forward again needs nothing: the newer build reads every version.
 (`store::WRITER_VERSION`). A commit that stores a schema using a typed
 declaration (a `date` property, `items`, `min` or `max`; an object type's
 `unique`, `closed` or `instruction`; a link type's `properties`, `closed`,
-`card`, `inverse_card` or `instruction`; see [SCHEMA.md](SCHEMA.md#property-types-and-typed-declarations)
+`card`, `inverse_card` or `instruction`; a shape property's
+`datatype = "date"`; see [SCHEMA.md](SCHEMA.md#property-types-and-typed-declarations)
 and docs/design/TYPED.md D8) raises `head.min_writer` to 2 in the same
 transaction (`GREATEST`, so it never falls). That covers `schema.apply`,
 approved proposals, file imports, reverts, undo, pack installs, the first
@@ -149,7 +150,9 @@ declares one raises it too, even before the schema holds it: a schema
 version's `changes`, and a schema proposal whenever it is filed, reviewed
 or otherwise rewritten (an older build would drop the typed fields from the
 proposal it rewrites, and approving it would commit the change without
-them). A build older than this one then refuses every state-changing write on the tenant with
+them). So does a change set with an `acknowledge` migration that names a
+`check` (an older build reads it as a bare acknowledge, which accepts
+more). A build older than this one then refuses every state-changing write on the tenant with
 `unavailable: tenant requires a newer onto-intelli (writer version 2; …)`,
 instead of writing past rules it does not judge or storing a schema without
 the declarations. Removing the declarations later does not lower it.
@@ -157,19 +160,39 @@ Upgrade every replica before the first typed declaration. To roll back:
 
 1. Remove the typed declarations with ordinary schema changes
    (`schema.apply`): put the properties, object types and link types again
-   without the new fields, and retype `date` properties (to `string`, which
-   keeps every value), so the head schema uses none of them. An older build
-   cannot read a head version that still holds a `date` property at all.
-   Reject the open proposals that declare typed fields too: an older build
-   would approve them without those fields. Stored history stays as it is:
-   the older build cannot read a schema version, or a proposal of any
-   status, whose documents hold a `date` type. There, only the versions
-   after the declarations were removed can be read, diffed, reverted or
-   undone, and those proposals cannot be loaded.
-2. As the operator, run `UPDATE <tenant schema>.head SET min_writer = 1;`
+   without the new fields, retype `date` properties (to `string`, which
+   keeps every value), and put shapes again without a `date` datatype (for
+   example `string`) or `delete_shape` them, so the head schema uses none
+   of them. An older build cannot read a head version that still holds a
+   `date` property or a shape datatype of `date` at all. Reject the open
+   proposals that declare typed fields, or whose migrations carry an
+   `acknowledge` with a `check`, too: an older build would approve them
+   without those fields. Stored history stays as it is: the older build
+   cannot read a schema version, or a proposal of any status, whose
+   documents hold a `date` type. There, only the versions after the
+   declarations were removed can be read, diffed, reverted or undone, and
+   those proposals cannot be loaded. In `schema_mode = "config"`,
+   `schema.apply` is refused: step 2 replaces this step.
+2. Make the schema files the older build loads readable by it. It parses
+   the files `[ontology] schema` and `extend` name at every start, in
+   either mode, and refuses to start on a `date` type, a typed field it
+   does not know (`unique`, `closed`, `instruction`, `card`, `items`,
+   `min`, `max` and the rest), a `.onto` layer (it reads every layer as
+   TOML) or a package it does not know (`builtin:code-graph`). Retype
+   `date` properties in the files to `string`, drop the typed fields, and
+   replace each `.onto` layer and `builtin:code-graph` with an equivalent
+   TOML layer (in live mode, a type that simply disappears from the files
+   would be imported as a deletion on the next open). In config mode, then
+   start this build once on the edited files, so it records them as an
+   untyped head version: the older build reads the head version when it
+   opens a tenant, in every mode, and cannot open one that holds `date`.
+   Skipping the edit is not safe either: an older build that does start
+   on TOML files holding only `unique`, `closed` or `instruction` ignores
+   them and writes without those checks.
+3. As the operator, run `UPDATE <tenant schema>.head SET min_writer = 1;`
    (for example `UPDATE onto_acme.head SET min_writer = 1;`). This step is
    deliberately manual. `MemoryStore::set_min_writer` does the same for an
-   in-memory store.
+   in-memory store. Then start the older build.
 
 **Reserved tenant ids.** Since the change feed, `{prefix}_sys` (`onto_sys`)
 is the deployment's shared schema (the `wake` table), so the tenant ids
@@ -314,7 +337,14 @@ Search fuses two rankings. BM25 runs in memory, where it ranks better than
   in the writing process computes the marked vectors in batches. A new or
   retitled entity is found lexically at once and by vector a few
   milliseconds later. `Ontology::flush_vectors()` waits for it, for tests
-  and bulk loaders.
+  and bulk loaders. The thread never waits for a row a write holds: it
+  locks rows in id order with `SKIP LOCKED` and leaves a held row, or one
+  rewritten since it was read (its `xmin` changed), pending for its next
+  pass. So it cannot deadlock with a write that locks the same rows in
+  another order, and never stores the vector of a text the row no longer
+  holds. A write the server still rolls back for a deadlock or a
+  serialization failure (SQLSTATE `40P01`, `40001`) is run again, up to
+  three more times, before its error is returned.
 - An update that changes no searchable text (a state, a number) touches no
   indexed column. With the page room that `fillfactor = 85` leaves, it is a
   HOT update and writes no index entry at all. That matters because an

@@ -399,6 +399,71 @@ fn annotations_attach_by_position_and_refuse_the_wrong_place() {
 }
 
 #[test]
+fn a_diagnostic_stays_on_one_line_whatever_the_names_it_quotes() {
+    // A quoted name or annotation argument holding a line break is written
+    // escaped, so no line of the message reads as another diagnostic.
+    let text = "type \"a\\nb\"\ntype \"a\\nb\"\ntype c @category(\"x\\n9:9: forged\")\ntype d { \"p\\nq\": int \"p\\nq\": int }";
+    let e = Schema::empty().extend_dsl(text).unwrap_err().to_string();
+    assert!(!e.contains('\n') && !e.contains('\r'), "{e}");
+    for part in [
+        r#"2:6: type "a\nb" is declared twice (first at line 1)"#,
+        r#"not "x\n9:9: forged""#,
+        r#"property "p\nq" is declared twice in type d"#,
+    ] {
+        assert!(e.contains(part), "{part} in {e}");
+    }
+    // The body a missing brace leaves open is named the same way.
+    assert!(messages("type \"a\\nb\" {\n  x: int\n").contains(r#"expected '}' to close type "a\nb""#));
+    // Plain names print as they are.
+    assert!(
+        messages("type a @category(robot)")
+            .contains("@category takes one of thing, actor, container, artifact or knowledge, not robot")
+    );
+}
+
+#[test]
+fn a_list_of_enum_without_values_is_reported_where_it_is_written() {
+    let d = diagnostics("type a {\n  x: [enum]\n}");
+    assert_eq!(
+        (d[0].line, d[0].column, d[0].message.as_str()),
+        (2, 6, "a list of enum needs its values: [enum(a, b)]")
+    );
+    assert_eq!(d.len(), 1, "{d:?}");
+    // With values it is a typed list; a bare scalar enum stays legal (D7).
+    let l = layer("type a { x: [enum(lead, member)] y: enum }");
+    assert_eq!(l.object_types["a"].properties["x"].items, Some(PropType::Enum));
+    assert!(l.object_types["a"].properties["y"].values.is_empty());
+    // Empty parentheses are reported once, as before.
+    let d = diagnostics("type a { x: [enum()] }");
+    assert_eq!(
+        d.iter().map(|d| d.message.as_str()).collect::<Vec<_>>(),
+        ["empty parentheses: list at least one value"]
+    );
+}
+
+#[test]
+fn repeated_interface_links_are_kept_as_written_like_in_toml() {
+    let text = "link r: * -> *\ninterface i { link r link r }";
+    assert_eq!(layer(text).interfaces["i"].links, strings(&["r", "r"]));
+    let toml = Schema::from_toml("[link_types.r]\n[interfaces.i]\nlinks = [\"r\", \"r\"]\n").unwrap();
+    assert_eq!(toml.interfaces["i"].links, strings(&["r", "r"]), "compile accepts the repeat");
+    let mut s = Schema::empty();
+    s.extend_dsl(text).unwrap();
+    assert_eq!(s.interfaces["i"].links, toml.interfaces["i"].links);
+    let rendered = dsl::render(&s, &RenderOptions::default()).unwrap();
+    let mut again = Schema::empty();
+    again.extend_dsl(&rendered.text).unwrap();
+    assert_eq!(again.interfaces["i"].links, strings(&["r", "r"]), "{}", rendered.text);
+}
+
+#[test]
+fn a_weight_beyond_a_finite_number_is_reported_where_it_is_written() {
+    let d = diagnostics("link r: * -> * @weight(1e39)");
+    assert_eq!((d[0].line, d[0].column, d[0].message.as_str()), (1, 16, "@weight 1e39 is not a finite number"));
+    assert_eq!(layer("link r: * -> * @weight(0.5)").link_types["r"].weight, 0.5);
+}
+
+#[test]
 fn diagnostics_carry_positions_and_recovery_reports_every_declaration() {
     let text = "\
 type a {
@@ -464,12 +529,9 @@ fn input_and_diagnostics_are_bounded() {
     assert_eq!(diagnostics(&"#".repeat(500)).len(), MAX_DIAGNOSTICS + 1);
 }
 
-#[test]
-fn many_unique_annotations_parse_and_layer_in_linear_time() {
-    // Near the 1 MiB bound: a header tuple and a property marked @unique for
-    // each of n properties. The tuple bookkeeping, and the merge onto an
-    // existing type, must not be quadratic in their number.
-    let n = MAX_INPUT_BYTES / 40;
+/// A type with a header tuple and a property marked @unique for each of
+/// `n` properties.
+fn unique_annotations(n: usize) -> String {
     let mut text = String::from("type a");
     for i in 0..n {
         let _ = write!(text, " @unique(q{i})");
@@ -479,19 +541,46 @@ fn many_unique_annotations_parse_and_layer_in_linear_time() {
         let _ = writeln!(text, "q{i}: string @unique");
     }
     text.push('}');
+    text
+}
+
+/// How long `unique_annotations(n)` takes to parse and to layer onto an
+/// existing type (the fastest of three runs each), checking that both keep
+/// one tuple per property.
+fn parse_and_layer_times(n: usize) -> (Duration, Duration) {
+    let text = unique_annotations(n);
     assert!(text.len() <= MAX_INPUT_BYTES, "{} bytes", text.len());
-    let start = Instant::now();
-    let parsed = dsl::parse(&text);
-    let parsing = start.elapsed();
-    let l = parsed.unwrap_or_else(|d| panic!("{:?}", &d[..d.len().min(3)]));
-    assert_eq!(l.object_types["a"].unique.len(), n, "a property's tuple the header lists is not added again");
-    let mut s = Schema::from_toml("[object_types.a]\n").unwrap();
-    let start = Instant::now();
-    s.extend_dsl(&text).unwrap();
-    let layering = start.elapsed();
-    assert_eq!(s.object_types["a"].unique.len(), n);
-    let bound = Duration::from_secs(5);
-    assert!(parsing < bound && layering < bound, "{n} tuples: parsing took {parsing:?}, layering {layering:?}");
+    let (mut parsing, mut layering) = (Duration::MAX, Duration::MAX);
+    for _ in 0..3 {
+        let start = Instant::now();
+        let parsed = dsl::parse(&text);
+        parsing = parsing.min(start.elapsed());
+        let l = parsed.unwrap_or_else(|d| panic!("{:?}", &d[..d.len().min(3)]));
+        assert_eq!(l.object_types["a"].unique.len(), n, "a property's tuple the header lists is not added again");
+        let mut s = Schema::from_toml("[object_types.a]\n").unwrap();
+        let start = Instant::now();
+        s.extend_dsl(&text).unwrap();
+        layering = layering.min(start.elapsed());
+        assert_eq!(s.object_types["a"].unique.len(), n);
+    }
+    (parsing, layering)
+}
+
+#[test]
+fn many_unique_annotations_parse_and_layer_in_linear_time() {
+    // Near the 1 MiB bound, and a quarter of that. The tuple bookkeeping,
+    // and the merge onto an existing type, must not be quadratic in their
+    // number: four times the tuples take about four times as long, where a
+    // quadratic pass would take sixteen.
+    let n = MAX_INPUT_BYTES / 40;
+    let (parsing, layering) = parse_and_layer_times(n);
+    let (parsing_quarter, layering_quarter) = parse_and_layer_times(n / 4);
+    let growth = |small: Duration, large: Duration| large.as_secs_f64() / small.as_secs_f64().max(1e-6);
+    let (p, l) = (growth(parsing_quarter, parsing), growth(layering_quarter, layering));
+    assert!(
+        p < 10.0 && l < 10.0,
+        "{n} tuples: parsing took {parsing:?} ({p:.1}x a quarter), layering {layering:?} ({l:.1}x)"
+    );
 }
 
 #[test]

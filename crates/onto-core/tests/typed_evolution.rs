@@ -175,6 +175,116 @@ fn issue_samples_name_only_what_the_planner_may_read_and_stay_out_of_proposals()
     assert!(seen(&admin()).contains(&"person:boss".to_string()));
 }
 
+const MEMOS: &str = r#"
+[object_types.memo]
+properties.code = { type = "string" }
+
+[object_types.note]
+properties.code = { type = "string" }
+"#;
+
+/// A `kind:secret` object only `person:boss` (and admins) may read.
+fn secret(kind: &str) -> EntityInput {
+    EntityInput::new(kind, "secret", "Secret")
+        .prop("code", "TOPSECRET-42")
+        .prop("visibility", "restricted")
+        .prop("acl", json!(["person:boss"]))
+}
+
+#[test]
+fn a_migration_error_quotes_stored_values_only_to_whoever_may_read_the_objects_it_writes() {
+    use onto_core::policy::Role;
+    let steward = Role::parse("schema_steward").unwrap();
+    let governance = onto_core::live_schema::Governance { approve_roles: vec![steward.clone()], ..Default::default() };
+    let o = Ontology::open(
+        Schema::from_toml(MEMOS).unwrap(),
+        std::sync::Arc::new(onto_core::store::MemoryStore::default()),
+        onto_core::OntologyOptions { governance, ..Default::default() },
+    )
+    .unwrap();
+    let eve = Principal::viewer("eve", "*");
+    let approver = Principal::new("sam", vec![Role::Viewer, steward], vec!["*".into()]);
+    let to_int = set(json!({ "changes": [
+        { "op": "delete_object_type", "name": "note" },
+        { "op": "rename_object_type", "from": "memo", "to": "note" },
+        { "op": "put_property", "object_type": "note", "name": "code", "def": { "type": "int" } } ] }));
+    // Filed while no memo exists, so it validates.
+    let input = |set: &SchemaChangeSet| ProposalInput {
+        title: "Numeric codes".into(),
+        rationale: String::new(),
+        change_set: set.clone(),
+        source: None,
+    };
+    let id = o.propose_schema(&ctx(), input(&to_int)).unwrap().proposal.id;
+    o.upsert(&ctx(), secret("memo")).unwrap();
+    assert!(o.get(&eve, "memo:secret").is_err(), "eve may not read the memo");
+    let quoted = "TOPSECRET-42";
+    // The planner, the proposer and the approver who may not read the memo
+    // learn that the migration fails, not what it holds.
+    let neutral = "migration does not validate (its error names objects you may not read)";
+    let p = o.schema_plan(&eve, &to_int).unwrap();
+    assert_eq!(p.errors, [neutral]);
+    let e = o.propose_schema(&ActionContext::new(eve.clone(), "default"), input(&to_int)).unwrap_err();
+    assert!(e.to_string().contains(neutral) && !e.to_string().contains(quoted), "{e}");
+    // Once the schema moves on, a reader of the open proposal gets a fresh
+    // preview, planned as that reader may see the graph.
+    let other = json!({ "op": "put_object_type", "name": "other", "def": {} });
+    o.schema_apply(&ctx(), set(json!({ "changes": [other] }))).unwrap();
+    let seen = o.get_proposal(&eve, &id).unwrap();
+    assert!(seen.stale, "{seen:?}");
+    assert_eq!(seen.preview.as_ref().map(|p| p.errors.clone()), Some(vec![neutral.to_string()]));
+    let view = serde_json::to_string(&seen).unwrap();
+    assert!(!view.contains(quoted), "{view}");
+    let e = o.review_proposal(&ActionContext::new(approver, "default"), &id, Decision::Approve, "", None).unwrap_err();
+    assert!(e.to_string().contains(neutral) && !e.to_string().contains(quoted), "{e}");
+    // An admin may read the memo and sees the value that fails.
+    let p = o.schema_plan(&admin(), &to_int).unwrap();
+    assert!(p.errors.iter().any(|e| e.contains(quoted)), "{:?}", p.errors);
+
+    // A retype onto an id that exists names both ids only to a planner who
+    // may read both.
+    let o = world(MEMOS);
+    o.upsert(&ctx(), secret("memo")).unwrap();
+    o.upsert(&ctx(), secret("note")).unwrap();
+    let retype = set(json!({ "changes": [{ "op": "delete_object_type", "name": "memo",
+        "migrations": [{ "action": "retype", "to": "note" }] }] }));
+    let p = o.schema_plan(&eve, &retype).unwrap();
+    assert_eq!(p.errors, ["cannot retype an object: its new id already exists"]);
+    let p = o.schema_plan(&admin(), &retype).unwrap();
+    assert_eq!(p.errors, ["cannot retype memo:secret: note:secret already exists"]);
+}
+
+/// How long a plan takes that retypes one guest into a person scope where
+/// `n` people already share an empty email under an acknowledged tuple.
+fn plan_time_with_a_shared_group(n: usize) -> std::time::Duration {
+    let o = world(&format!("{PEOPLE}\n[object_types.guest]\nproperties.email = {{ type = \"string\" }}\n"));
+    let mut people: Vec<Mutation> = (0..n).map(|i| Mutation::Upsert(person(&format!("p{i}"), ""))).collect();
+    people.push(Mutation::Upsert(EntityInput::new("guest", "g", "G").prop("email", "")));
+    o.apply(&ctx(), people).unwrap();
+    let ack = json!([{ "action": "acknowledge", "check": "unique_conflict" }]);
+    o.schema_apply(&ctx(), set(json!({ "changes": [put_type(&o, "person", json!({ "unique": [["email"]] }), ack)] })))
+        .unwrap();
+    let retype = set(json!({ "changes": [{ "op": "delete_object_type", "name": "guest",
+        "migrations": [{ "action": "retype", "to": "person" }] }] }));
+    let start = std::time::Instant::now();
+    let p = o.schema_plan(&admin(), &retype).unwrap();
+    let took = start.elapsed();
+    assert_eq!(p.issue_samples[0].sample, ["guest:g"], "only the moved object shares the tuple anew");
+    assert!(p.issue_samples[0].reason.ends_with(&format!("; {n} more accepted before)")), "{:?}", p.issue_samples);
+    took
+}
+
+#[test]
+fn a_large_group_accepted_before_costs_the_planner_linear_time() {
+    // The fastest of a few runs at each size. Eight times the objects take
+    // about eight times as long; a pass over the group per member of it
+    // (as when it searched a list of the accepted ones) takes some twenty.
+    let best = |n: usize, runs: usize| (0..runs).map(|_| plan_time_with_a_shared_group(n)).min().unwrap_or_default();
+    let (small, large) = (best(2_000, 3), best(16_000, 2));
+    let growth = large.as_secs_f64() / small.as_secs_f64().max(1e-6);
+    assert!(growth < 14.0, "8x the objects took {growth:.1}x the time ({small:?} to {large:?})");
+}
+
 #[test]
 fn an_acknowledged_tuple_binds_new_writes_and_keeps_the_old_pair() {
     let o = people_with_a_shared_email();
@@ -311,6 +421,92 @@ fn an_unchanged_rule_never_triggers_a_detector() {
         .unwrap();
     let p = plan_of(&o, put_type(&o, "person", json!({ "description": "Someone." }), json!([])));
     assert!(p.applicable() && !p.breaking, "{p:?}");
+}
+
+const REPLICAS: &str = r#"
+[object_types.service]
+properties.replicas = { type = "int" }
+properties.owner = { type = "string" }
+
+[action_types.scale]
+risk = "low"
+parameters.service = { type = "entity", kinds = ["service"], required = true }
+
+[[action_types.scale.effects]]
+patch = { id = "{service}", props = { replicas = 3 } }
+"#;
+
+#[test]
+fn a_value_an_undo_restores_under_an_unchanged_range_blocks_no_later_change() {
+    let o = world(REPLICAS);
+    o.upsert(&ctx(), EntityInput::new("service", "a", "A").prop("replicas", -5)).unwrap();
+    let params = json!({ "service": "service:a" }).as_object().cloned().unwrap();
+    let r = o.apply_action(&ctx(), "scale", &params, Default::default()).unwrap();
+    assert_eq!(r.status, "applied", "{:?}", r.reason);
+    let min_one = json!({ "op": "put_property", "object_type": "service", "name": "replicas",
+        "def": { "type": "int", "min": 1 } });
+    o.schema_apply(&ctx(), set(json!({ "changes": [min_one] }))).unwrap();
+    // The undo restores the value the action replaced (D6).
+    o.undo_action(&ctx(), &r.id, false).unwrap();
+    assert_eq!(o.get(&admin(), "service:a").unwrap().props["replicas"], json!(-5));
+    let legacy = "1 service entities hold values of replicas that are not int of at least 1; they were stored \
+                  before that rule (set_default, convert or drop_values would fix them)";
+    for change in [
+        json!({ "op": "put_property", "object_type": "service", "name": "region", "def": { "type": "string" } }),
+        json!({ "op": "put_property", "object_type": "service", "name": "owner",
+            "def": { "type": "string", "description": "Who runs it." } }),
+        json!({ "op": "put_property", "object_type": "service", "name": "replicas",
+            "def": { "type": "int", "min": 1, "description": "How many run." } }),
+        put_type(&o, "service", json!({ "description": "Something we run." }), json!([])),
+    ] {
+        let p = plan_of(&o, change.clone());
+        assert!(p.applicable() && !p.breaking && p.risk != Risk::High, "{change}: {p:?}");
+        assert_eq!(p.warnings, [legacy], "{change}");
+    }
+    // A migration still fixes them when asked to.
+    let fixed = json!({ "op": "put_property", "object_type": "service", "name": "region", "def": { "type": "string" },
+        "migrations": [{ "action": "drop_values", "property": "replicas" }] });
+    o.schema_apply(&ctx(), set(json!({ "changes": [fixed] }))).unwrap();
+    assert!(o.get(&admin(), "service:a").unwrap().props.get("replicas").is_none());
+    // A rule that changes judges them again.
+    let o = world(REPLICAS);
+    o.upsert(&ctx(), EntityInput::new("service", "a", "A").prop("replicas", -5)).unwrap();
+    let p = plan_of(
+        &o,
+        json!({ "op": "put_property", "object_type": "service", "name": "replicas",
+            "def": { "type": "int", "min": 1 } }),
+    );
+    assert!(!p.applicable() && p.breaking, "{p:?}");
+}
+
+const AGES: &str = r#"
+[object_types.party]
+properties.age = { type = "int" }
+
+[object_types.person]
+extends = "party"
+description = "Someone."
+"#;
+
+#[test]
+fn a_value_issue_goes_with_the_change_that_alters_its_rule_not_an_earlier_description_put() {
+    let o = world(AGES);
+    o.upsert(&ctx(), EntityInput::new("person", "a", "A").prop("age", -5)).unwrap();
+    let described = put_type(&o, "person", json!({ "description": "A human." }), json!([]));
+    let ranged = json!({ "op": "put_property", "object_type": "party", "name": "age",
+        "def": { "type": "int", "min": 0 }, "migrations": [{ "action": "drop_values", "property": "age" }] });
+    let p = o.schema_plan(&admin(), &set(json!({ "changes": [described, ranged] }))).unwrap();
+    let reason = "1 person entities hold values of age that are not int of at least 0";
+    assert!(!p.changes[0].breaking && p.changes[0].reasons.is_empty(), "{:?}", p.changes);
+    assert!(p.changes[1].breaking && p.changes[1].reasons.contains(&reason.to_string()), "{:?}", p.changes);
+    assert!(p.risk_reasons.iter().any(|r| r.starts_with("breaking: put_property party.age")), "{:?}", p.risk_reasons);
+    // A removed property's acknowledgement goes with the change that deletes it.
+    let described = put_type(&o, "person", json!({ "description": "A human." }), json!([]));
+    let deleted = json!({ "op": "delete_property", "object_type": "party", "name": "age",
+        "migrations": [{ "action": "acknowledge" }] });
+    let p = o.schema_plan(&admin(), &set(json!({ "changes": [described, deleted] }))).unwrap();
+    assert!(p.applicable(), "{p:?}");
+    assert!(p.warnings.iter().any(|w| w.contains("keep untyped values of age (acknowledged)")), "{:?}", p.warnings);
 }
 
 #[test]
@@ -567,6 +763,96 @@ fn removing_or_loosening_an_enforced_declaration_is_visible() {
     assert!(p.changes[0].reasons.is_empty() && p.risk == Risk::Low, "{p:?}");
 }
 
+const LAYERED: &str = r#"
+[interfaces.aged]
+properties.age = { type = "int", min = 0 }
+
+[object_types.party]
+properties.age = { type = "int", min = 0, max = 150 }
+
+[object_types.person]
+extends = "party"
+
+[object_types.citizen]
+implements = ["aged"]
+
+[object_types.strict]
+properties.age = { type = "int", min = 0 }
+
+[object_types.lax]
+properties.age = { type = "int" }
+
+[object_types.pupil]
+extends = "strict"
+
+[object_types.member]
+extends = "pupil"
+
+[object_types.other]
+properties.y = { type = "string" }
+
+[link_types.member_of]
+properties.role = { type = "enum", values = ["lead", "member"] }
+properties.weight = { type = "int" }
+properties.code = { type = "string", pattern = "^[A-Z]+$", max_length = 3 }
+"#;
+
+#[test]
+fn a_loosening_through_an_override_an_interface_or_a_new_parent_is_visible() {
+    let o = world(LAYERED);
+    let plain_age =
+        |ty: &str| json!({ "op": "put_property", "object_type": ty, "name": "age", "def": { "type": "int" } });
+    // A subtype that overrides a stricter inherited definition.
+    loosens(&o, plain_age("person"), "drops min 0 of person.age");
+    loosens(&o, plain_age("person"), "drops max 150 of person.age");
+    // A type that overrides its interface's definition.
+    loosens(&o, plain_age("citizen"), "drops min 0 of citizen.age");
+    // A type that moves to a looser parent: named once, where it moves,
+    // not again on the subtype below it.
+    let p = plan_of(&o, put_type(&o, "pupil", json!({ "extends": "lax" }), json!([])));
+    assert!(p.changes[0].reasons.contains(&"drops min 0 of pupil.age".to_string()), "{:?}", p.changes);
+    assert!(!p.changes[0].reasons.iter().any(|r| r.contains("member.age")), "{:?}", p.changes);
+    assert!(p.risk_reasons.iter().any(|r| r.contains("drops min 0 of pupil.age")), "{:?}", p.risk_reasons);
+    // Widening a link property's own rules loosens an enforced declaration (D4).
+    let widened = put_link(
+        &o,
+        "member_of",
+        json!({ "properties": { "role": { "type": "string" }, "weight": { "type": "json" },
+            "code": { "type": "string" } } }),
+        json!([]),
+    );
+    for reason in [
+        "widens link member_of.role from enum to string",
+        "widens link member_of.weight from int to json",
+        "drops pattern of link member_of.code",
+        "drops max_length 3 of link member_of.code",
+    ] {
+        loosens(&o, widened.clone(), reason);
+    }
+    let more = put_link(
+        &o,
+        "member_of",
+        json!({ "properties": { "role": { "type": "enum", "values": ["lead", "member", "guest"] },
+            "weight": { "type": "int" }, "code": { "type": "string", "pattern": "^[A-Z]+$", "max_length": 3 } } }),
+        json!([]),
+    );
+    loosens(&o, more, "adds values guest to link member_of.role");
+}
+
+#[test]
+fn a_subtype_that_leaves_a_unique_parent_carries_the_reason_not_an_earlier_change() {
+    let o = world(&format!("{ACCOUNTS}extends = \"account\"\n"));
+    assert_eq!(o.schema().object_types["admin_account"].extends.as_deref(), Some("account"));
+    let unrelated =
+        json!({ "op": "put_property", "object_type": "account", "name": "note", "def": { "type": "string" } });
+    let left = put_type(&o, "admin_account", json!({ "extends": null }), json!([]));
+    let p = o.schema_plan(&admin(), &set(json!({ "changes": [unrelated, left] }))).unwrap();
+    let reason = "takes admin_account out of unique (email) of account";
+    assert!(p.changes[0].reasons.is_empty(), "{:?}", p.changes);
+    assert!(p.changes[1].reasons.contains(&reason.to_string()), "{:?}", p.changes);
+    assert!(p.risk_reasons.iter().any(|r| r.contains(reason) && r.contains("admin_account")), "{:?}", p.risk_reasons);
+}
+
 // ── property renames and deletes ─────────────────────────────────────────
 
 const STAFF: &str = r#"
@@ -607,6 +893,50 @@ fn renaming_a_property_renames_it_in_unique_tuples_where_it_is_inherited() {
     assert_eq!(s.object_types["employee"].unique, [["mail", "team"]]);
     assert_eq!(s.object_types["contractor"].unique, [["email"]], "contractor declares its own email");
     assert_eq!(o.get(&admin(), "employee:e1").unwrap().props["mail"], json!("x@test"));
+}
+
+const MAILBOXES: &str = r#"
+[object_types.party]
+unique = [["email"]]
+properties.email = { type = "string" }
+
+[object_types.person]
+extends = "party"
+properties.mail = { type = "string" }
+
+[object_types.org]
+properties.mail = { type = "string" }
+
+[object_types.vendor]
+extends = "org"
+properties.email = { type = "string" }
+"#;
+
+#[test]
+fn a_property_cannot_be_renamed_onto_a_name_its_objects_already_have() {
+    let o = world(MAILBOXES);
+    o.apply(
+        &ctx(),
+        vec![
+            Mutation::Upsert(EntityInput::new("person", "p1", "P1").prop("email", "a@x").prop("mail", "same@x")),
+            Mutation::Upsert(EntityInput::new("person", "p2", "P2").prop("email", "b@x").prop("mail", "same@x")),
+        ],
+    )
+    .unwrap();
+    // The moved values would overwrite the stored emails and share party's
+    // unique tuple unjudged.
+    let rename = |ty: &str, from: &str, to: &str| {
+        set(json!({ "changes": [{ "op": "rename_property", "object_type": ty, "from": from, "to": to }] }))
+    };
+    let p = o.schema_plan(&admin(), &rename("person", "mail", "email")).unwrap();
+    assert!(!p.valid && p.errors.iter().any(|e| e.contains("person already has email (declared by party)")), "{p:?}");
+    assert!(o.schema_apply(&ctx(), rename("person", "mail", "email")).is_err());
+    assert_eq!(o.get(&admin(), "person:p1").unwrap().props["email"], json!("a@x"));
+    // A subtype that declares the name itself would have its values overwritten too.
+    let p = o.schema_plan(&admin(), &rename("org", "mail", "email")).unwrap();
+    assert!(!p.valid && p.errors.iter().any(|e| e.contains("org already has email (declared by vendor)")), "{p:?}");
+    // A name no object has yet is free.
+    assert!(o.schema_plan(&admin(), &rename("person", "mail", "inbox")).unwrap().applicable());
 }
 
 #[test]

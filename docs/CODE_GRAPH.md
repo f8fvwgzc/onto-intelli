@@ -28,7 +28,7 @@ redefines a type or relation of another package, and its place after `builtin:co
 them. In a hub, the setting covers every tenant; a per-tenant registry pack is phase 2.
 
 The package uses typed declarations (unique tuples, closed link types, typed link properties), so a store
-that holds it refuses writers older than this build (the writer fence, TYPED.md D8).
+that holds it refuses writers older than this build (the writer fence, [design/TYPED.md](design/TYPED.md) D8).
 
 ## Vocabulary
 
@@ -36,15 +36,27 @@ that holds it refuses writers older than this build (the writer fence, TYPED.md 
 
 | lge | Kind | Identity (unique tuple) | Properties |
 |---|---|---|---|
-| one index run | `code_index` | `source` | `source`, `commit` (hex), `dirty`, `service_depth` (≥ 0), `projection` (≥ 1, required) |
+| one index run | `code_index` | `source` | `source`, `commit` (lower-case hex), `dirty`, `service_depth` (≥ 0), `projection` (≥ 1, required) |
 | `Service` (a directory unit) | `code_component` | `(source, path)` | `path` is `Service.root`, relative to the repository root, `.` for the root |
-| `ApiEndpoint` (not placeholders) | `api_endpoint` | `(source, http_method, route)` | `http_method` in upper case (`GET`), `route` as the router declares it |
+| `ApiEndpoint` (not placeholders) | `api_endpoint` | `(source, http_method, route)` | `http_method` in upper case (`GET`, `ANY` for any method), `route` as lge normalizes it (`/v1/orders/{}`) |
 | `DbTable` | `code_table` | `(source, name)` | `name` lower-cased, as lge's id is |
 | `Queue` | `message_channel` | `(source, name)` | `name` as the code names it |
 
 Every identity member is required. `source` matches `^[a-z0-9_-]{1,40}$` on every kind. `code_table.name`
 matches `^[^A-Z]+$`: the schema's regular expressions have no Unicode case classes, so the exporter must
-lower-case non-ASCII letters itself (lge's id already does).
+lower-case non-ASCII letters itself (lge's id already does). `api_endpoint.http_method` matches
+`^[A-Z]{1,16}$`: ASCII capitals only, so a wildcard `*` or a method with a hyphen (`M-SEARCH`) is refused.
+`code_index.commit` matches `^[0-9a-f]{7,64}$`: lower-case hex, 7 to 64 characters. A value that breaks
+one of these patterns fails its whole chunk, so the exporter normalizes it (lower-cases the commit hash)
+or skips and reports the object and its edges, as it does for an id the recipe refuses. These two patterns
+are still open before projection 1 is frozen ([design/TYPED.md](design/TYPED.md) section 10).
+
+`route` is lge's `ApiEndpoint.route`, the output of `normalize_route`: a segment that is wholly a parameter
+(`{id}`, `:id`, `<int:id>`, `[id]`, a template hole such as `${id}`) becomes `{}`; the scheme, host, query
+and fragment are dropped; the route has a leading slash and no trailing slash (the root is `/`). A segment
+that is only partly a parameter, such as `{id}.json`, stays as written. lge keeps one endpoint node per
+method and normalized route, and points `CALLS_API` at it, so routes it merges (`/orders/{id}` in one
+service, `/orders/:id` in another) are one `api_endpoint`.
 
 ### Link types
 
@@ -93,8 +105,9 @@ Rules of the vocabulary:
   connector prunes `depends_on`). Inverse names are checked against every built-in package and pack
   (`read_by` belongs to the data catalog, so the inverse of `reads_table` is `read_by_component`).
 
-Every type and link type carries an `instruction` for agents (written by the export, never by hand; how
-to read the provenance). Agents see the declarations with
+Every type and link type carries an `instruction` for agents: who writes it (the export, never by hand,
+for everything except `runs_as`, which people or deployment connectors assert) and how to read the
+provenance. Agents see the declarations with
 `onto schema render --format compact --kind code_component`.
 
 ## Ids: the frozen recipe
@@ -123,6 +136,7 @@ The exporter skips and reports any object whose id the recipe refuses, and every
 | `code_index` | `shop` | `code_index:shop` |
 | `code_component` | `shop`, `services/orders` | `code_component:shop.services/orders` |
 | `code_component` | `shop`, `.` (the root) | `code_component:shop.%2E` |
+| `api_endpoint` | `shop`, `GET`, `/v1/orders/{}` | `api_endpoint:shop.GET./v1/orders/{}` |
 | `api_endpoint` | `shop`, `GET`, `/v1/orders/{id}.json` | `api_endpoint:shop.GET./v1/orders/{id}%2Ejson` |
 | `api_endpoint` | `shop`, `GET`, `/v1/rates/{from}>{to}.json` | `api_endpoint:shop.GET./v1/rates/{from}%3E{to}%2Ejson` |
 | `api_endpoint` | `shop`, `GET`, `/v1/search%20all` | `api_endpoint:shop.GET./v1/search%2520all` |
@@ -137,6 +151,8 @@ values. It also refuses an unknown kind and the wrong number of identity values,
 rather than data. The same recipe in Python, which takes the identity values of one of the kinds above:
 
 ```python
+from __future__ import annotations  # `str | None` and `list[str]` on Python before 3.10
+
 import re
 import unicodedata
 
@@ -218,7 +234,7 @@ that it is a line of the fixture:
 `onto ingest shop.jsonl --source lge` applies the file in chunks of 500 records. Upserts come before
 links and no link type declares a minimum, so any chunk boundary is safe. Each chunk is applied whole or
 not at all, and `onto ingest` stops at the first refused chunk: the chunks before it stay applied and the
-chunks after it are never sent, which leaves a partial projection. (With `--background`, a refused chunk
+chunks after it are never sent, which leaves a partial projection. (With `--async`, a refused chunk
 counts as a failed job in the ingest stats and the later chunks are still applied.) Applying the same file
 again once the cause is fixed completes it.
 
@@ -226,7 +242,7 @@ So `repository:{source}` must exist before the export is applied (the repository
 name creates it): the `indexes_repository` line needs it, and without it the chunk that holds the line is
 refused and the ingest stops there.
 
-The write judge refuses, with a check name (TYPED.md section 6):
+The write judge refuses, with a check name ([design/TYPED.md](design/TYPED.md) section 6):
 
 | Refused | Check |
 |---|---|

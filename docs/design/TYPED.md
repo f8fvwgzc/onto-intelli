@@ -29,7 +29,8 @@ Phase 1:
    (`schema.render`).
 10. `builtin:code-graph`: the vocabulary for local-graph-intelli-engine ("lge").
 
-Phase 2 holds the parts the review showed need more machinery first: §11.
+Phase 2 holds the parts the review showed need more machinery first, and the other work this record
+calls phase 2: §11.
 
 ## 1. Decisions in one place
 
@@ -172,8 +173,9 @@ Compile rules (new field only):
 - Each tuple is non-empty and has no repeated member.
 - Each member is a property of the type (its own, inherited, or from an interface) with type `string`,
   `text`, `int`, `bool`, `enum`, `date` or `timestamp`.
-- A type with a `backing` that syncs (`sync = true`) may not declare `unique` in phase 1. One duplicate
-  source row would fail its whole 500-row chunk on every crawl (§11).
+- A type with a `backing` that syncs (`sync = true`), or a type with a subtype or implementer that syncs,
+  may not declare `unique` in phase 1. The tuple covers subtypes (see Meaning), so one duplicate source row
+  would fail its whole 500-row chunk on every crawl (§11).
 
 Meaning: within one workspace, no two objects of the declaring type **or its subtypes** share the tuple.
 
@@ -230,9 +232,11 @@ Compile rules (new fields only):
 - A link type that has a `backing`, or that a `backing.links` entry names, declares neither `card` nor
   `inverse_card`, neither bound. Sync writes those links on a later pass by design (§11), and a maximum
   would fail a sync chunk.
-- `card.min > 0` is refused when a `from` kind, or a subtype of one, syncs from a backing
-  (`backing.sync = true`): sync creates those objects without the link. `inverse_card.min > 0` is
-  refused for the same reason when a `to` kind, or a subtype of one, syncs.
+- `card.min > 0` is refused when a `from` kind, a subtype of one, or an implementer of an interface it
+  names syncs from a backing (`backing.sync = true`): sync creates those objects without the link. For a
+  symmetric link type `card` counts either end, so a synced kind in `from` or `to` refuses the minimum.
+  `inverse_card.min > 0` is refused for the same reason when a `to` kind (or a subtype or implementer of
+  one) syncs.
 - A connector purge deletes objects with ordinary `Delete` mutations, so a purge is judged like any
   delete.
 
@@ -316,12 +320,25 @@ inheritance and interfaces. For example, a type that starts to extend a closed p
 not accept the new issues. An acknowledged issue stays in the data: the rule binds new writes (D3), and the
 plan's warnings record the accepted count per check.
 
+*(Phase 1 review:)* the `min`/`max`/`items`/`date` row runs through `accepts` over every kind in a change's
+scope, so it is gated here like the others: a value that only a typed rule refuses, under a definition of
+the property whose value rule the change leaves as it was, is data stored before that rule (an undo or a
+merge restores such values, D6). It is a counted warning, not a `needs_migration` entry, and a
+`set_default`, `convert` or `drop_values` still resolves it. A value issue goes with the change that alters
+the property's definition for the kind, not an earlier put that only edits a description.
+
 Removing or loosening an enforced declaration never breaks data. It is still visible: the change's reasons
 and the plan's risk reasons name it (for example "drops unique (email) of person" or "opens closed type
-issue"), and the risk is at least `medium`.
+issue"), and the risk is at least `medium`. Effective rules count here too *(phase 1 review)*: a loosening
+that reaches a kind through a subtype override, an interface or a new parent is named on the kind where it
+starts; a kind that leaves the scope of a tuple its old parent keeps is named on the change that moves it;
+and every rule of a link property (its type, enum values, `pattern`, `max_length`) is enforced (D4), so
+widening one is a loosening.
 
 `rename_property` rewrites the property inside `unique` tuples on the declaring type and its descendants,
-as it already does for `constraints.unique`.
+as it already does for `constraints.unique`. It is refused onto a name the type already has through an
+ancestor or an interface, or that a subtype declares *(phase 1 review)*: the moved values would overwrite
+the values held there and pass the tuple over that name unjudged.
 
 ### 7.2 Config mode
 
@@ -428,9 +445,12 @@ instead of 90.
 - Empty parentheses are an error.
 - `@range` needs `..` and at least one bound.
 - `@card(N)` means exactly N. `..b` means `0..b`.
-- A bare `enum` (or `[enum]`) is an enum without values. Compile keeps such an enum legal (D7, a lint
-  finding), so the printer must be able to write it; `enum()` is still an error. *(Added in stage 4: the
-  grammar of revision 2 required values, which left a stored schema the language could not express.)*
+- A bare scalar `enum` is an enum without values. Compile keeps such an enum legal (D7, a lint finding),
+  so the printer must be able to write it; `enum()` is still an error. *(Added in stage 4: the grammar of
+  revision 2 required values, which left a stored schema the language could not express.)* `[enum]` is
+  different: it is a list of enum (§3.2), whose values must be non-empty, so compile refuses it without
+  values and no stored schema holds one. Write `[enum(a, b)]` (`@values` is refused on it, §8.2).
+  *(Corrected in the phase 1 review.)*
 
 `*` endpoints mean "any kind" (an empty `from` or `to`).
 
@@ -479,7 +499,17 @@ The parser also reports, beyond the grammar *(recorded in stage 4)*:
 - a type, link type, interface or property declared twice in one text (a layer states each once; the second
   would silently replace or merge into the first);
 - a missing `}`, at the declaration keyword that follows it (a keyword followed by `:` is still a property
-  named like it), so the next declaration parses normally on top of the depth-0 recovery.
+  named like it), so the next declaration parses normally on top of the depth-0 recovery;
+- `[enum]` without values, at its `[` ("a list of enum needs its values: [enum(a, b)]"), rather than leaving
+  it to compile's error in TOML terms *(phase 1 review)*;
+- a `@weight` beyond a finite number, at the annotation, like a `@range` bound *(phase 1 review)*.
+
+A message names input text the way the printer writes a name: bare when it is a plain name, otherwise
+quoted with its control characters escaped, so every diagnostic stays on one line *(phase 1 review)*.
+
+Repeated interface links (`link assigned_to` twice in one interface body) are accepted and kept as written,
+as a repeated entry of `links` is in TOML; compile does not refuse one, so a stored schema may hold one and it
+must round-trip *(recorded in the phase 1 review)*.
 
 `Schema::extend_dsl(text)` merges the layer with the same function that merges a TOML layer. Split
 `extend_toml` into parsing plus a shared `extend_layer`, then compile. The merge rules:
@@ -591,7 +621,7 @@ names the projection version it follows (`projection = 1`), not lge's storage sc
 |---|---|---|
 | one index run | `code_index` | `source` |
 | `Service` (a directory unit) | `code_component` | `(source, path)`; `path` is `Service.root`, `.` for the root |
-| `ApiEndpoint` (not placeholders) | `api_endpoint` | `(source, http_method, route)` |
+| `ApiEndpoint` (not placeholders) | `api_endpoint` | `(source, http_method, route)`; `route` is lge's normalized route (parameters as `{}`), so routes lge merges are one object |
 | `DbTable` | `code_table` | `(source, name)`; `name` is lower-cased, as lge's id is |
 | `Queue` | `message_channel` | `(source, name)` |
 | `DEPENDS_ON` (service to service) | `component_depends_on` | |
@@ -666,16 +696,27 @@ Pruning removed things belongs to the future connector.
   ingest` stops at a refused chunk and leaves the earlier chunks applied). An object skipped for its id
   takes its edges with it. A property the exporter does not know for a run is sent as `null`, which
   removes the earlier run's value (upserts merge).
-- *Open before projection 1 is frozen:* `api_endpoint.http_method` carries the pattern `^[A-Z]{1,16}$`
-  (documented in docs/CODE_GRAPH.md), which refuses a wildcard such as `*` and with it the whole ingest
-  chunk. It has not been checked against the method values lge emits; the package is a preview so that
-  this can still change.
+- *Open before projection 1 is frozen:* two patterns, both documented in docs/CODE_GRAPH.md, refuse a
+  value and with it the whole ingest chunk, so the exporter normalises or skips such values:
+  - `api_endpoint.http_method` carries `^[A-Z]{1,16}$`, which refuses a wildcard such as `*` and a method
+    with a hyphen such as `M-SEARCH`. lge upper-cases the method a route declares and writes `ANY` for none
+    (lge-resolve `routes::http_method`); it does not filter other characters.
+  - `code_index.commit` carries `^[0-9a-f]{7,64}$`. lge writes the full lower-case hex id of `HEAD`
+    (lge-index `git::head_commit`, a git2 object id), which matches; an abbreviated or upper-case hash from
+    another exporter does not.
+
+  The package is a preview so that both can still change. *(Phase 1 review: the commit pattern added here.)*
+- *`api_endpoint.route`* is lge's `ApiEndpoint.route`, the output of lge-core `normalize_route`: a segment
+  that is wholly a parameter (`{id}`, `:id`, `<int:id>`, `[id]`, a template hole) becomes `{}`; scheme, host,
+  query and fragment are dropped; a leading slash, no trailing slash. lge keeps one endpoint node per
+  (method, normalized route) and points `CALLS_API` at it, so the export does too. *(Phase 1 review: the
+  contract first said "as the router declares it", which lge does not keep.)*
 - *Existing test scoped:* `builtin_packages_serialize_without_any_typed_key` (tests/typed.rs, stage 1)
   asserted that no built-in package uses a typed declaration. This package must, so the test now keeps
   every assertion for every package that predates the typed ontology and checks, for `code-graph`, that
   it is typed and that all its typed keys are its own.
 
-## 11. Phase 2: what the review moved out, and what it needs first
+## 11. Phase 2: what the review moved out, the rest of phase 2, and what each needs first
 
 | Feature | Needs first |
 |---|---|
@@ -686,7 +727,8 @@ Pruning removed things belongs to the future connector.
 | `schema.audit` | the detectors of §7.1 run over stored data with a reader predicate, and exact counts only for readers who see the whole scope |
 | A persistent unique index | maintained in `Graph::index` and `unindex` and rebuilt on schema change; it lifts §4.3's cost and the ban on synced types |
 | Commit-end rules for synced types | sync that drops offending rows before the commit, plus a structured judge result |
-| Typed query validation, JSON Schema per type, a query language | see §12 |
+| A per-tenant registry pack for `builtin:code-graph` (§10) | a pack-registry and marketplace entry, which the package lacks today (stage 6 notes): registry metadata and description wording, and a sample data set with its one documented shape violation (`packs.rs`); a decision on whether preview packs are listed or installable; install as a live schema change, which raises that store's `min_writer` (D8) because the pack carries typed declarations |
+| Typed query validation, JSON Schema per type, a query language | not designed yet. First a decision on the query surface (patterns from GQL and PG-Schema, §12, or the existing filter API), before validation or a language can be specified. JSON Schema per type needs a mapping of every property type and phase 1 constraint (`date`, `items`, `min`/`max`, enum, `required`, `closed` as `additionalProperties: false`) and a rule for stamped and derived fields |
 
 ## 12. Why these choices (research record)
 

@@ -21,7 +21,7 @@
 # control characters to %XX per UTF-8 byte), joined with '.', after
 # '{kind}:'. At most 256 bytes. Examples: code_index:shop,
 # code_component:shop.services/orders, code_component:shop.%2E (the root),
-# api_endpoint:shop.GET./v1/orders/{id}, code_table:shop.orders.
+# api_endpoint:shop.GET./v1/orders/{}, code_table:shop.orders.
 #
 # Observed link types are closed and carry the provenance properties; no
 # link type declares a minimum (exports arrive in chunks).
@@ -46,7 +46,7 @@ description = "One lge index of a repository: the commit it read, whether the tr
 instruction = "Written by the lge export, one per source, never by hand. Its id is code_index:{source}. Indexing the same source again updates this object (commit, dirty) rather than creating another. Every object of the projection links to it with in_code_index."
 unique = [["source"]]
 properties.source = { type = "string", required = true, pattern = '^[a-z0-9_-]{1,40}$', description = "The index name, unique per store: use the repository connector's name, so that repository:{source} exists." }
-properties.commit = { type = "string", pattern = '^[0-9a-f]{7,64}$', description = "The commit the index read (hex); absent when the tree is not a git checkout." }
+properties.commit = { type = "string", pattern = '^[0-9a-f]{7,64}$', description = "The commit the index read (lower-case hex, as git writes it); absent when the tree is not a git checkout." }
 properties.dirty = { type = "bool", description = "The working tree had uncommitted changes when it was indexed." }
 properties.service_depth = { type = "int", min = 0, description = "How many directory levels below the root lge looked for components." }
 properties.projection = { type = "int", required = true, min = 1, description = "The projection version the export follows (1), not lge's storage schema version." }
@@ -68,11 +68,11 @@ category = "artifact"
 icon = "plug"
 color = "#8b5cf6"
 description = "An HTTP endpoint that a component's code declares (lge's ApiEndpoint, placeholders left out)."
-instruction = "Written by the lge export, never by hand. Its identity is (source, http_method, route), the route as the router declares it. The components that expose it and call it are its exposes_api and calls_api links."
+instruction = "Written by the lge export, never by hand. Its identity is (source, http_method, route), the route as lge normalizes it (one object per lge ApiEndpoint, so routes that differ only in parameter names are one object). The components that expose it and call it are its exposes_api and calls_api links."
 unique = [["source", "http_method", "route"]]
 properties.source = { type = "string", required = true, pattern = '^[a-z0-9_-]{1,40}$', description = "The index it belongs to (code_index.source)." }
-properties.http_method = { type = "string", required = true, pattern = '^[A-Z]{1,16}$', description = "The method in upper case, as the router declares it (GET, POST, ...)." }
-properties.route = { type = "string", required = true, description = "The path template as the router declares it (/v1/orders/{id})." }
+properties.http_method = { type = "string", required = true, pattern = '^[A-Z]{1,16}$', description = "The method in upper case, as the router declares it (GET, POST, ...; ANY for any method)." }
+properties.route = { type = "string", required = true, description = "The route as lge normalizes it: parameters as {}, no host or query, a leading slash and no trailing slash (/v1/orders/{})." }
 
 [object_types.code_table]
 label = "Code table"

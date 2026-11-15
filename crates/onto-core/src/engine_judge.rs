@@ -84,13 +84,19 @@ fn judge_unique(schema: &Schema, st: &Stage<'_>, p: &Principal, ty: &ObjectType)
         moved.sort_by(|a, b| a.0.id.cmp(&b.0.id));
         let wanted: HashSet<(&str, &[Cow<'_, str>])> =
             moved.iter().map(|(e, k)| (e.workspace.as_str(), k.as_slice())).collect();
-        // Most objects in scope share no first member with a moved tuple:
-        // they are passed over before the rest of their tuple is read.
-        let firsts: HashSet<&str> = moved.iter().filter_map(|(_, k)| k.first()).map(Cow::as_ref).collect();
+        // Most objects in scope hold, for some member, a value no moved
+        // tuple holds: they are passed over at that member, before the rest
+        // of their tuple is read. Members are tried most varied first, so a
+        // member every object shares (an index's `source`) filters nothing
+        // wherever it stands in the tuple.
+        let mut values: Vec<(usize, HashSet<&str>)> = (0..members.len())
+            .map(|i| (i, moved.iter().filter_map(|(_, k)| k.get(i)).map(Cow::as_ref).collect()))
+            .collect();
+        values.sort_by_key(|(i, v)| (std::cmp::Reverse(v.len()), *i));
         let stored = scope.iter().flat_map(|k| st.g.of_kind(k)).filter(|e| !st.ents.contains_key(&e.id));
         let mut holders: HashMap<(&str, Vec<Cow<'_, str>>), Vec<&Entity>> = HashMap::new();
         for e in staged.iter().copied().chain(stored) {
-            if !tuple.member(e, 0).is_some_and(|first| firsts.contains(first.as_ref())) {
+            if !values.iter().all(|(i, v)| tuple.member(e, *i).is_some_and(|m| v.contains(m.as_ref()))) {
                 continue;
             }
             let Some(key) = tuple.key(e) else { continue };

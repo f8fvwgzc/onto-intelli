@@ -174,6 +174,20 @@ fn short(s: &str) -> String {
     }
 }
 
+/// Text from the input as a message names it: bare when it is a plain name,
+/// else quoted with its control characters escaped (as the printer writes
+/// names), at most 40 characters. A diagnostic stays on one line whatever
+/// the input holds.
+fn shown(s: &str) -> String {
+    let cut = short(s);
+    if is_plain(s) {
+        return cut;
+    }
+    let mut out = String::new();
+    push_quoted(&mut out, &cut);
+    out
+}
+
 #[derive(Clone, Debug)]
 struct Token {
     tok: Tok,
@@ -906,7 +920,7 @@ impl<'a> Parser<'a> {
     fn declare(&mut self, keyword: &'static str, name: &Named) -> bool {
         let key = (keyword, name.text.clone());
         if let Some(first) = self.declared.get(&key) {
-            let message = format!("{keyword} {} is declared twice (first at line {first})", name.text);
+            let message = format!("{keyword} {} is declared twice (first at line {first})", shown(&name.text));
             self.error(name.line, name.col, message);
             return false;
         }
@@ -928,7 +942,7 @@ impl<'a> Parser<'a> {
             self.applied(&a, r, &mut seen, false);
         }
         if *self.peek() == Tok::LBrace {
-            let body = self.body(Owner::Interface, &format!("interface {}", name.text))?;
+            let body = self.body(Owner::Interface, &format!("interface {}", shown(&name.text)))?;
             iface.properties = body.properties;
             iface.links = body.links;
         }
@@ -963,7 +977,7 @@ impl<'a> Parser<'a> {
             self.applied(&a, r, &mut seen, a.name == "unique");
         }
         if *self.peek() == Tok::LBrace {
-            let body = self.body(Owner::Type, &format!("type {}", name.text))?;
+            let body = self.body(Owner::Type, &format!("type {}", shown(&name.text)))?;
             ty.properties = body.properties;
             add_property_tuples(&mut ty.unique, body.unique);
         }
@@ -989,7 +1003,7 @@ impl<'a> Parser<'a> {
             self.applied(&a, r, &mut seen, false);
         }
         if *self.peek() == Tok::LBrace {
-            lt.properties = self.body(Owner::Link, &format!("link {}", name.text))?.properties;
+            lt.properties = self.body(Owner::Link, &format!("link {}", shown(&name.text)))?.properties;
         }
         if self.declare("link", &name) {
             self.layer.link_types.insert(name.text, lt);
@@ -1074,7 +1088,8 @@ impl<'a> Parser<'a> {
             }
             let (name, def, unique) = self.prop_decl(owner)?;
             if let Some(first) = lines.get(&name.text) {
-                let message = format!("property {} is declared twice in {decl} (first at line {first})", name.text);
+                let message =
+                    format!("property {} is declared twice in {decl} (first at line {first})", shown(&name.text));
                 self.error(name.line, name.col, message);
                 continue;
             }
@@ -1126,7 +1141,14 @@ impl<'a> Parser<'a> {
             return Ok(PropertyDef { ty, values, ..PropertyDef::default() });
         }
         let open = self.bump();
+        // `[enum]` parses, but a list of enum takes its values in the type
+        // (`@values` is refused there), and compile refuses one without
+        // them (TYPED.md section 3.2): say so here, where it is written.
+        let bare_enum = matches!(self.peek(), Tok::Ident(w) if w == "enum") && self.peek_at(1).tok != Tok::LParen;
         let (items, values) = self.elem("an element type")?;
+        if bare_enum {
+            self.error(open.line, open.col, "a list of enum needs its values: [enum(a, b)]");
+        }
         self.expect(Tok::RBracket, "']' to close the list type")?;
         if matches!(items, PropType::List | PropType::Json) {
             let message =
@@ -1292,7 +1314,7 @@ fn category(word: &str) -> std::result::Result<Category, String> {
         other => {
             return Err(format!(
                 "@category takes one of thing, actor, container, artifact or knowledge, not {}",
-                short(other)
+                shown(other)
             ));
         }
     })
@@ -1344,7 +1366,11 @@ fn link_annotation(lt: &mut LinkType, a: &Ann) -> Applied {
         "closed" => a.flag().map(|()| lt.closed = true),
         "weight" => a
             .number()
-            .and_then(|n| n.parse::<f32>().map_err(|_| format!("@weight takes a number, not {n}")))
+            .and_then(|n| match n.parse::<f32>() {
+                Ok(w) if w.is_finite() => Ok(w),
+                Ok(_) => Err(format!("@weight {n} is not a finite number")),
+                Err(_) => Err(format!("@weight takes a number, not {n}")),
+            })
             .map(|w| lt.weight = w),
         "description" => a.text().map(|s| lt.description = s),
         "instruction" => a.text().map(|s| lt.instruction = s),
@@ -1596,8 +1622,8 @@ fn touching_links(schema: &Schema, kinds: &BTreeSet<String>) -> BTreeSet<String>
         }
     }
     for iface in kinds.iter().filter_map(|k| schema.interfaces.get(k)) {
-        for rel in &iface.links {
-            let base = schema.resolve_rel(rel).map_or_else(|| rel.trim_start_matches('^').to_string(), |(b, _)| b);
+        // A name that resolves to no link type touches none.
+        for (base, _) in iface.links.iter().filter_map(|rel| schema.resolve_rel(rel)) {
             if schema.link_types.contains_key(&base) {
                 links.insert(base);
             }
