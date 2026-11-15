@@ -788,8 +788,13 @@ impl SchemaPlan {
 
     /// The lock violations an admin overrides, as the `schema.change`
     /// audit event records them for every reader: their reasons name
-    /// nothing only this plan's planner may read (D10).
+    /// nothing only this plan's planner may read (D10). A commit that
+    /// overrides no lock (most of them) copies nothing: this runs under the
+    /// graph write lock.
     pub(crate) fn stored_overrides(&self) -> Vec<LockViolation> {
+        if !self.locked_violations.iter().any(|v| v.overridden) {
+            return Vec::new();
+        }
         self.stored_copy().locked_violations.into_iter().filter(|v| v.overridden).collect()
     }
 
@@ -3074,6 +3079,13 @@ impl<'p> Projection<'p> {
         }
     }
 
+    /// The kinds of `es` after the migration, each once, in the order its
+    /// first object comes (objects the migration deletes have none).
+    fn distinct_kinds<'s>(&'s self, es: &[&'s Entity]) -> Vec<&'s str> {
+        let mut seen: HashSet<&str> = HashSet::new();
+        es.iter().filter_map(|e| self.kind(e)).filter(|k| seen.insert(*k)).collect()
+    }
+
     /// `e`'s value of `prop` after the migration, when it is not `null`.
     fn value<'s>(&'s self, e: &'s Entity, prop: &str) -> Option<&'s Value> {
         let v = match self.fixes.get(&e.id).and_then(|f| f.set.get(prop)) {
@@ -4251,11 +4263,16 @@ impl<'a, 'g> Evolution<'a, 'g> {
         } else if !newly_allowed.is_empty() {
             by_kind().or_else(|| self.rel_change(rel)).or_else(by_migration)
         } else {
-            let kinds = || under.iter().filter_map(|e| view.kind(e));
-            by_migration()
-                .or_else(|| kinds().find_map(|k| self.retype_change(k)))
-                .or_else(|| self.rel_change(rel))
-                .or_else(|| kinds().find_map(|k| self.kind_change(k, KindRule::Any)))
+            by_migration().or_else(|| {
+                // Each kind once, in the order its first object comes: the
+                // lookups scan the change list, and many objects share a kind.
+                let kinds = view.distinct_kinds(under);
+                kinds
+                    .iter()
+                    .find_map(|k| self.retype_change(k))
+                    .or_else(|| self.rel_change(rel))
+                    .or_else(|| kinds.iter().find_map(|k| self.kind_change(k, KindRule::Any)))
+            })
         }
     }
 
@@ -6247,6 +6264,23 @@ mod tests {
         assert!(property_loosening(&floats, &ints, "p.scores").is_empty(), "narrowed");
     }
 
+    /// A stored object whose kind is its id's prefix (`person:a`).
+    fn entity(id: &str) -> Entity {
+        Entity {
+            id: id.into(),
+            kind: id.split_once(':').map(|(k, _)| k).unwrap_or_default().into(),
+            workspace: "default".into(),
+            title: id.into(),
+            state: None,
+            props: Map::new(),
+            aliases: Vec::new(),
+            provenance: None,
+            created_at: 0,
+            updated_at: 0,
+            revision: 1,
+        }
+    }
+
     #[test]
     fn a_rename_alone_touches_no_object_for_the_bounds() {
         let base = Schema::from_toml(
@@ -6262,19 +6296,6 @@ mod tests {
             "#,
         )
         .unwrap();
-        let entity = |id: &str| Entity {
-            id: id.into(),
-            kind: id.split_once(':').map(|(k, _)| k).unwrap_or_default().into(),
-            workspace: "default".into(),
-            title: id.into(),
-            state: None,
-            props: Map::new(),
-            aliases: Vec::new(),
-            provenance: None,
-            created_at: 0,
-            updated_at: 0,
-            revision: 1,
-        };
         let link = |from: &str, rel: &str, to: &str| crate::model::Link {
             from: from.into(),
             rel: rel.into(),
@@ -6397,5 +6418,38 @@ mod tests {
              record leaves out); cannot retype an object: its new id already exists; change 1 (put_object_type \
              device): unknown property"
         );
+    }
+
+    #[test]
+    fn stored_overrides_hold_only_overridden_violations_with_neutral_reasons() {
+        // No lock overridden: the audit event records none.
+        let plan = plan_with_merging_counts();
+        assert!(plan.stored_overrides().is_empty());
+        // An overridden lock is recorded with the neutral reason, and the
+        // plan the committer is told keeps its own texts.
+        let mut plan = plan_with_merging_counts();
+        plan.locked_violations[0].overridden = true;
+        let own = plan.locked_violations[0].reason.clone();
+        let stored = plan.stored_overrides();
+        let neutral = "11 vendor entities hold properties that closed vendor does not declare";
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].reason, format!("a breaking change to the locked definition: {neutral}"));
+        assert_eq!(plan.locked_violations[0].reason, own);
+        assert!(own.contains("color"), "{own}");
+    }
+
+    #[test]
+    fn distinct_kinds_name_each_kind_once_in_the_order_its_first_object_comes() {
+        let fixes: BTreeMap<Id, Fix> = BTreeMap::from([
+            ("gadget:g".to_string(), Fix { delete: true, ..Default::default() }),
+            ("person:y".to_string(), Fix { retype: Some("member".into()), ..Default::default() }),
+        ]);
+        let (del, moves) = (BTreeSet::new(), BTreeMap::new());
+        let view = Projection::new(&fixes, &del, &moves);
+        let objects: Vec<Entity> =
+            ["vendor:a", "person:x", "vendor:b", "gadget:g", "person:y", "vendor:c"].into_iter().map(entity).collect();
+        let refs: Vec<&Entity> = objects.iter().collect();
+        // gadget:g is deleted, person:y is a member after the migration.
+        assert_eq!(view.distinct_kinds(&refs), ["vendor", "person", "member"]);
     }
 }

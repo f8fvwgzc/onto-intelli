@@ -254,21 +254,22 @@ least `medium` (also "widens items of person.scores from int to float",
 owns optional"). `rename_property` renames the property in the `unique`
 tuples of its type and of the subtypes that inherit it; `delete_property`
 drops the tuples that name it, with a warning for each one (a tuple that
-another one still implies is not a loosening). A plan stored in a
-proposal names no undeclared property: its texts say how many objects
-hold properties a closed type does not declare (one text per kind and
-list: a change's reasons count every holder, `needs_migration` the holders
-of the issues no migration resolves, the warnings those an `acknowledge`
-keeps), and each reader's view of the proposal names the properties that
-reader may read in its samples. The same holds for the stored plan's lock
-violations and risk reasons, for the error a failed approval stores and for
-its `schema.proposal.fail` audit event (the approver's own error names what
+another one still implies is not a loosening). A plan stored in a proposal
+names no undeclared property: its texts say how many objects hold
+properties a closed type does not declare (one text per kind and list: a
+change's reasons count every holder, `needs_migration` the holders of the
+issues no migration resolves, the warnings those an `acknowledge` keeps),
+and each reader's view of the proposal names the properties that reader may
+read in its samples. The same holds for the stored plan's lock violations
+and risk reasons, for the error a failed approval stores and for its
+`schema.proposal.fail` audit event (the approver's own error names what
 they may read; a stored error says only that the migration's dry run
 failed, or that a retype's new id exists, without the ids and values the
 approver's error quotes), and for the overridden lock violations a
-`schema.change` audit event records. A stored plan holds no samples, neither the issues' nor
-the changes' (`changes[].sample`): each reader of an open proposal gets the
-samples they may read, and a plan names only objects its planner may read.
+`schema.change` audit event records. A stored plan holds no samples,
+neither the issues' nor the changes' (`changes[].sample`): each reader of
+an open proposal gets the samples they may read, and a plan names only
+objects its planner may read.
 
 Each break must be resolved by a **migration**, given on the change or for
 the whole set (`"migrations": [...]`). Selectors you leave out (`kind`,
