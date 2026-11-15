@@ -658,6 +658,41 @@ fn an_update_may_not_remove_a_required_property() {
     assert_eq!((e.to_string().as_str(), e.check()), ("invalid: account.handle is required", None));
 }
 
+#[test]
+fn a_commit_is_judged_against_what_was_stored_not_its_own_earlier_writes() {
+    let mut ranged = replica_schema();
+    ranged.extend_toml("[object_types.service]\nproperties.replicas = { type = 'int', min = 1 }\n").unwrap();
+    let store = Arc::new(Seeded(MemoryStore::default(), vec![stored_service("a", Some(-5))], Vec::new()));
+    let o = Ontology::open(ranged, store, OntologyOptions::default()).unwrap();
+    let replicas = |key: &str, n: i64| upsert(EntityInput::new("service", key, key).prop("replicas", n));
+    // A legacy value changed and restored in one commit is the stored value (D3)...
+    o.apply(&ctx(), vec![replicas("a", 3), replicas("a", -5)]).unwrap();
+    assert_eq!(prop_of(&o, "service:a", "replicas"), Some(json!(-5)));
+    // ...one changed again to another value that does not fit is not...
+    assert_eq!(check_of(o.apply(&ctx(), vec![replicas("a", 3), replicas("a", -6)])), "bad_value");
+    // ...and every write to an object the commit creates is judged whole.
+    assert_eq!(check_of(o.apply(&ctx(), vec![replicas("b", 2), replicas("b", -5)])), "bad_value");
+    assert!(o.get(&admin(), "service:b").is_err(), "the commit is refused whole");
+
+    let o = legacy_world(ACCOUNTS, vec![stored("account", "legacy", json!({ "email": "old@x.test" }))], Vec::new());
+    let unset =
+        |id: &str| Mutation::Patch(EntityPatch { id: id.into(), unset: vec!["handle".into()], ..Default::default() });
+    // A required property the stored object lacked may be given and taken
+    // back in one commit...
+    let given = upsert(EntityInput::new("account", "legacy", "Legacy").prop("handle", "legacy"));
+    o.apply(&ctx(), vec![given, unset("account:legacy")]).unwrap();
+    assert_eq!(prop_of(&o, "account:legacy", "handle"), None);
+    // ...but one the commit's own create gave the object may not be taken.
+    let created = vec![upsert(account("ada", "ada@x.test")), unset("account:ada")];
+    assert_eq!(check_of(o.apply(&ctx(), created)), "required_removed");
+    // Deleting and re-creating an object in one commit judges the new one whole.
+    o.upsert(&ctx(), account("bo", "bo@x.test")).unwrap();
+    let delete = Mutation::Delete(onto_core::EntityRef { id: "account:bo".into() });
+    let reborn = upsert(EntityInput::new("account", "bo", "Bo").prop("email", "bo@x.test"));
+    let e = o.apply(&ctx(), vec![delete, reborn]).unwrap_err();
+    assert_eq!(e.to_string(), "invalid: account.handle is required");
+}
+
 /// A closed type with an interface, a subtype that inherits `closed`, and
 /// an open type.
 const VAULTS: &str = r#"
@@ -1005,6 +1040,33 @@ fn an_acknowledged_violator_can_be_repaired_step_by_step() {
     o.unlink(&ctx(), "ticket:over", "belongs_to", "project:p2").unwrap();
     // Below the minimum, a link is a repair.
     o.link(&ctx(), "ticket:orphan", "belongs_to", "project:p2").unwrap();
+}
+
+#[test]
+fn card_refusals_neither_name_nor_count_the_links_of_objects_the_writer_may_not_read() {
+    let o = world(PROJECTS);
+    o.upsert(&ctx(), EntityInput::new("project", "p", "P")).unwrap();
+    let secret = EntityInput::new("ticket", "secret", "Secret")
+        .prop("visibility", "restricted")
+        .prop("acl", json!(["person:boss"]))
+        .link("belongs_to", "project:p");
+    o.upsert(&ctx(), secret).unwrap();
+    // Deleting the project takes the only belongs_to link from a ticket the
+    // member may not read: the refusal says neither which nor how many.
+    let eve = ActionContext::new(Principal::member("eve", "default"), "default");
+    let e = o.delete(&eve, "project:p").unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "invalid: another object you cannot read would have too few belongs_to links; card 1 needs at least 1 \
+         [check: card_min]"
+    );
+    // An admin may read it, and is told which and how many.
+    let e = o.delete(&ctx(), "project:p").unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "invalid: ticket:secret would have 0 belongs_to links; card 1 needs at least 1 [check: card_min]"
+    );
+    assert!(o.get(&admin(), "project:p").is_ok(), "nothing was deleted");
 }
 
 #[test]

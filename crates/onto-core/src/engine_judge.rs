@@ -6,6 +6,7 @@
 //! overlay becomes a batch. Replays are not judged (D6). A refusal names
 //! another object only when the acting principal may read it (D10).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde_json::Value;
@@ -37,9 +38,14 @@ pub(super) fn judge_commit(schema: &Schema, st: &Stage<'_>, p: &Principal) -> Re
     Ok(())
 }
 
+/// `e`'s id when `p` may read it.
+fn readable<'a>(p: &Principal, e: &'a Entity, g: &Graph) -> Option<&'a str> {
+    policy::visible(p, e, g).then_some(e.id.as_str())
+}
+
 /// `e`'s id when `p` may read it, else [`HIDDEN`].
 fn shown<'a>(p: &Principal, e: &'a Entity, g: &Graph) -> &'a str {
-    if policy::visible(p, e, g) { &e.id } else { HIDDEN }
+    readable(p, e, g).unwrap_or(HIDDEN)
 }
 
 // ── unique (section 4.3) ─────────────────────────────────────────────────
@@ -55,7 +61,7 @@ fn judge_unique(schema: &Schema, st: &Stage<'_>, p: &Principal, ty: &ObjectType)
     let staged: Vec<&Entity> = st.ents.values().flatten().filter(|e| in_scope.contains(e.kind.as_str())).collect();
     for members in &ty.unique {
         let tuple = Tuple::new(schema, &scope, members);
-        let mut moved: Vec<(&Entity, Vec<String>)> = staged
+        let mut moved: Vec<(&Entity, Vec<Cow<'_, str>>)> = staged
             .iter()
             .filter_map(|e| {
                 let key = tuple.key(e)?;
@@ -67,11 +73,17 @@ fn judge_unique(schema: &Schema, st: &Stage<'_>, p: &Principal, ty: &ObjectType)
             continue;
         }
         moved.sort_by(|a, b| a.0.id.cmp(&b.0.id));
-        let wanted: HashSet<(&str, &[String])> =
+        let wanted: HashSet<(&str, &[Cow<'_, str>])> =
             moved.iter().map(|(e, k)| (e.workspace.as_str(), k.as_slice())).collect();
+        // Most objects in scope share no first member with a moved tuple:
+        // they are passed over before the rest of their tuple is read.
+        let firsts: HashSet<&str> = moved.iter().map(|(_, k)| k[0].as_ref()).collect();
         let stored = scope.iter().flat_map(|k| st.g.of_kind(k)).filter(|e| !st.ents.contains_key(&e.id));
-        let mut holders: HashMap<(&str, Vec<String>), Vec<&Entity>> = HashMap::new();
+        let mut holders: HashMap<(&str, Vec<Cow<'_, str>>), Vec<&Entity>> = HashMap::new();
         for e in staged.iter().copied().chain(stored) {
+            if !tuple.member(e, 0).is_some_and(|first| firsts.contains(first.as_ref())) {
+                continue;
+            }
             let Some(key) = tuple.key(e) else { continue };
             if wanted.contains(&(e.workspace.as_str(), key.as_slice())) {
                 holders.entry((e.workspace.as_str(), key)).or_default().push(e);
@@ -122,29 +134,30 @@ impl<'a> Tuple<'a> {
 
     /// The canonical text of `e`'s values for the members, or `None` when
     /// one is missing or `null` (exempt).
-    fn key(&self, e: &Entity) -> Option<Vec<String>> {
-        let ts = self.timestamps.get(e.kind.as_str());
-        self.members
-            .iter()
-            .enumerate()
-            .map(|(i, m)| {
-                let v = e.props.get(m).filter(|v| !v.is_null())?;
-                Some(canonical(v, ts.is_some_and(|t| t[i])))
-            })
-            .collect()
+    fn key<'e>(&self, e: &'e Entity) -> Option<Vec<Cow<'e, str>>> {
+        (0..self.members.len()).map(|i| self.member(e, i)).collect()
+    }
+
+    /// The canonical text of `e`'s value for member `i`, or `None` when it
+    /// is missing or `null`.
+    fn member<'e>(&self, e: &'e Entity, i: usize) -> Option<Cow<'e, str>> {
+        let v = e.props.get(&self.members[i]).filter(|v| !v.is_null())?;
+        let timestamp = self.timestamps.get(e.kind.as_str()).is_some_and(|t| t[i]);
+        Some(canonical(v, timestamp))
     }
 }
 
 /// A value as unique tuples compare it: its text, case-sensitively; a
 /// timestamp as epoch milliseconds, so `2026-01-01` equals its millisecond
-/// value (a string that is no date or date-time stays as written).
-fn canonical(v: &Value, timestamp: bool) -> String {
+/// value (a string that is no date or date-time stays as written). A string
+/// is borrowed, not copied.
+fn canonical(v: &Value, timestamp: bool) -> Cow<'_, str> {
     if timestamp && let Some(ms) = v.as_str().and_then(parse_ts) {
-        return ms.to_string();
+        return Cow::Owned(ms.to_string());
     }
     match v {
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
+        Value::String(s) => Cow::Borrowed(s),
+        other => Cow::Owned(other.to_string()),
     }
 }
 
@@ -196,8 +209,16 @@ impl End {
         }
     }
 
-    /// `"{who} would have 3 owns links"`, in the words of this end.
-    fn would_have(self, who: &str, n: i64, rel: &str) -> String {
+    /// What a refusal says of an object's links of `rel` after the commit,
+    /// in the words of this end: `"ticket:t would have 3 owns links"`. Of an
+    /// object the writer may not read (`who` is `None`) it says neither the
+    /// id nor the count (D10): `"another object you cannot read would have
+    /// too many owns links"`, with `too` naming the direction.
+    fn would_have(self, who: Option<&str>, n: i64, too: &str, rel: &str) -> String {
+        let (who, n) = match who {
+            Some(id) => (id, n.to_string()),
+            None => (HIDDEN, format!("too {too}")),
+        };
         match self {
             End::Source => format!("{who} would have {n} {rel} links"),
             End::Target => format!("{who} would be the target of {n} {rel} links"),
@@ -254,11 +275,11 @@ fn judge_card(schema: &Schema, st: &Stage<'_>, p: &Principal, lt: &LinkType) -> 
                 && after > i64::from(max)
                 && (created || net > 0)
             {
-                let said = end.would_have(shown(p, e, st.g), after, rel);
+                let said = end.would_have(readable(p, e, st.g), after, "many", rel);
                 return Err(Error::violation("card_max", format!("{said}; {field} {card} allows at most {max}")));
             }
             if after < i64::from(card.min) && (created || net < 0) && end.allows(schema, lt, &e.kind) {
-                let said = end.would_have(shown(p, e, st.g), after, rel);
+                let said = end.would_have(readable(p, e, st.g), after, "few", rel);
                 return Err(Error::violation(
                     "card_min",
                     format!("{said}; {field} {card} needs at least {}", card.min),

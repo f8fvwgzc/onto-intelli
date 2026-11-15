@@ -1786,8 +1786,8 @@ impl Ontology {
                         Vec::new(),
                     ),
                 };
-                // The stage still holds the object as it was before this write.
-                judge_upsert(schema, st.entity(&id), &entity, st.replay)?;
+                // Judged before the merged object replaces the staged one.
+                judge_upsert(schema, judged_against(st, &id), &entity, st.replay)?;
                 let mut events = Vec::new();
                 if action == "entity.create" || !changed.is_empty() {
                     let derived = entity.provenance.as_ref().map(|p| p.derived_from.clone()).unwrap_or_default();
@@ -2017,12 +2017,23 @@ impl Ontology {
     }
 }
 
+/// What an upsert of `id` is judged against (docs/design/TYPED.md D3): the
+/// object as stored, so a commit that writes an object twice is judged on
+/// what it changes from the stored value, not from its own first write; an
+/// object created earlier in the commit as staged (all its values were
+/// judged when it was created); `None` when this write creates the object,
+/// including one the commit deleted and now re-creates.
+fn judged_against<'s>(st: &'s Stage<'_>, id: &str) -> Option<&'s Entity> {
+    let staged = st.entity(id)?;
+    Some(st.g.get(id).filter(|stored| stored.kind == staged.kind).unwrap_or(staged))
+}
+
 /// The per-mutation value rules of an upsert, judged on the merged object
-/// against the object `before` the write (docs/design/TYPED.md D3): every
+/// against the object `before` the write ([`judged_against`], D3): every
 /// property of an object the write creates, and for an update only the
-/// properties whose value it adds or changes ([`Schema::judge_value`]). A
-/// created object holds its required properties; an update keeps those the
-/// object held (section 4.6), except in a replay (D6).
+/// properties whose value differs from `before` ([`Schema::judge_value`]).
+/// A created object holds its required properties; an update keeps those
+/// `before` held (section 4.6), except in a replay (D6).
 fn judge_upsert(schema: &Schema, before: Option<&Entity>, after: &Entity, replay: bool) -> Result<()> {
     for (name, value) in &after.props {
         if before.is_some_and(|b| b.props.get(name) == Some(value)) {

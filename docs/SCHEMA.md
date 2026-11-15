@@ -92,8 +92,10 @@ any of them raises the store's writer version ([STORAGE.md](STORAGE.md#upgrades-
 Every write is judged by these declarations, on what it changes (TYPED.md
 D3). An upsert or patch is judged once `fill_only` and `replace` are merged:
 every property of an object it creates, and on an update the properties
-whose value it adds or changes. A value re-sent as it is stored is not
-judged, even when a rule declared later refuses it. A refusal by one of
+whose value differs from the stored object. A value re-sent as it is stored
+is not judged, even when a rule declared later refuses it, and neither is
+one a commit changes and then restores: a commit that writes an object twice
+is judged against what was stored, not against its own first write. A refusal by one of
 these rules ends in `[check: <name>]`, which `Error::check()` reads back;
 the older refusals (a value of the wrong JSON type, an enum value, a
 pattern, a maximum length, a state, an unknown property under `strict`, a
@@ -121,7 +123,8 @@ repaired step by step. Links removed because their other end was deleted
 count, so deleting the one target an object needs is refused. Dry runs
 (sheet ingest, pack samples) report the same refusals. A refusal names
 another object only when the writer may read it, otherwise "another object
-you cannot read", and never shows that object's values.
+you cannot read", and never shows that object's values or how many links it
+has.
 
 Writes that move or restore stored data (schema migrations, action undo,
 entity merge) skip these rules and still pass every older check, so data

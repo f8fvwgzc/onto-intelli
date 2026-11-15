@@ -1567,10 +1567,13 @@ impl Schema {
 
     /// [`validate_entity`](Self::validate_entity) for a replay: a write that
     /// moves or restores stored data (a schema migration, an action undo, an
-    /// entity merge). The typed ontology's value rules (`date`, `items`,
-    /// `min`, `max`) are skipped and every older check still applies, so
-    /// data accepted before such a rule was declared does not block the
-    /// replay (docs/design/TYPED.md D6).
+    /// entity merge). Every per-mutation rule of the typed ontology is
+    /// skipped: the value rules (`date`, `items`, `min`, `max`) and `closed`
+    /// (`undeclared_property`). Every older check still applies (the kind
+    /// under `strict`, the state, a value's JSON type, enum, pattern and
+    /// maximum length, and on create the required properties), so data
+    /// accepted before such a rule was declared does not block the replay
+    /// (docs/design/TYPED.md D6).
     pub fn validate_replayed_entity(
         &self,
         kind: &str,
