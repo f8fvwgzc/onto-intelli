@@ -865,7 +865,7 @@ impl Ontology {
             {
                 let g = self.inner_graph_read();
                 let (kept, _) = self.fill_only_links(&g, &planned, &muts);
-                if let Err(e) = self.stage_only(&g, &planned, ctx, kept) {
+                if let Err(e) = self.stage_only(&g, &planned, ctx, kept, false) {
                     // A dry run does not audit; a plain apply would have.
                     if let Error::Denied(reason) = &e {
                         self.audit_denied(ctx, reason, now_ms());

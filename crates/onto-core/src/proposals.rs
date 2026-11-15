@@ -231,6 +231,7 @@ impl Ontology {
                 Some(payload) => Extra {
                     kv: vec![(NS_PROPOSALS.into(), prop.id.clone(), serde_json::to_value(&prop)?)],
                     events: vec![o.event(ctx, &prop.workspace, action, None, now_ms(), payload, Vec::new())],
+                    min_writer: prop.change_set.min_writer(),
                     ..Default::default()
                 },
                 None => Extra::default(),
@@ -295,9 +296,12 @@ impl Ontology {
             "needs_migration": prop.plan.needs_migration.len(),
             "changes": prop.change_set.changes.iter().map(|c| format!("{} {}", c.op(), c.target())).collect::<Vec<_>>(),
         });
+        // A stored proposal that declares typed fields fences older
+        // builds, which would drop those fields when they review it (D8).
         let extra = Extra {
             kv: vec![(NS_PROPOSALS.into(), prop.id.clone(), serde_json::to_value(&prop)?)],
             events: vec![self.event(ctx, &prop.workspace, "schema.proposal.create", None, now, payload, Vec::new())],
+            min_writer: prop.change_set.min_writer(),
             ..Default::default()
         };
         self.apply_inner(ctx, Vec::new(), extra)?;

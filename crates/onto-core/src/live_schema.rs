@@ -50,7 +50,9 @@ use crate::model::{Entity, EntityInput, EntityRef, Id, LinkInput, Mutation};
 use crate::policy::{self, Access, Principal, Role};
 use crate::proposals::Proposer;
 use crate::reason::{self, AddedFact, Closure, Fact, ReasonOptions};
-use crate::schema::{Analysis, Cardinality, InterfaceType, LinkType, ObjectType, PropType, PropertyDef, Rule, Schema};
+use crate::schema::{
+    Analysis, Cardinality, InterfaceType, LinkType, ObjectType, PropType, PropertyDef, Rule, Schema, TYPED_WRITER,
+};
 use crate::shape_model::{Shape, ShapePath};
 use crate::store::Store;
 use crate::time::{fmt_ts, now_ms};
@@ -341,6 +343,17 @@ pub struct SchemaChangeSet {
     /// the plan and are recorded in the `schema.change` event.
     #[serde(default, skip_serializing_if = "is_false")]
     pub override_locks: bool,
+}
+
+impl SchemaChangeSet {
+    /// The writer version a store holding this change set must require
+    /// (`head.min_writer`, docs/design/TYPED.md D8): [`TYPED_WRITER`] when a
+    /// change [uses typed features](SchemaChange::uses_typed_features), else
+    /// `None`. Stored proposals and schema versions keep their change set,
+    /// and an older build would drop the typed fields on its next write.
+    pub fn min_writer(&self) -> Option<i32> {
+        self.changes.iter().any(SchemaChange::uses_typed_features).then_some(TYPED_WRITER)
+    }
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -901,6 +914,20 @@ impl SchemaChange {
                 format!("{}.{word}", section_name(*section))
             }
             SchemaChange::SetAnalysis { .. } => "analysis".into(),
+        }
+    }
+
+    /// Does this change declare something the typed ontology added (see
+    /// [`Schema::uses_typed_features`])? A build before it would drop those
+    /// fields from any stored document holding the change.
+    pub fn uses_typed_features(&self) -> bool {
+        match self {
+            SchemaChange::PutObjectType { def, .. } => def.uses_typed_features(),
+            SchemaChange::PutProperty { def, .. } => def.uses_typed_features(),
+            SchemaChange::PutLinkType { def, .. } => def.uses_typed_features(),
+            SchemaChange::PutInterface { def, .. } => def.uses_typed_features(),
+            SchemaChange::PutShape { def, .. } => def.uses_typed_features(),
+            _ => false,
         }
     }
 
@@ -3595,7 +3622,7 @@ impl Ontology {
             return;
         }
         let ctx = migration_ctx(&ActionContext::new(p.clone(), self.options().default_workspace.clone()));
-        if let Err(e) = self.stage_only(g, schema, &ctx, planned.mutations.clone()) {
+        if let Err(e) = self.stage_only(g, schema, &ctx, planned.mutations.clone(), true) {
             planned.plan.errors.push(format!("migration does not validate: {e}"));
             planned.plan.valid = false;
         }
@@ -3699,9 +3726,10 @@ impl Ontology {
             };
             let mut kv = version_kv(&sv)?;
             kv.extend(origin.kv.iter().cloned());
-            // The writer fence (D8): the new head, or a config baseline
+            // The writer fence (D8): the new head, the change set stored
+            // with it (an approved proposal's too), or a config baseline
             // stored with it, that uses typed declarations.
-            let mut min_writer = schema.min_writer();
+            let mut min_writer = schema.min_writer().max(set.min_writer());
             if let Some(c) = &origin.config {
                 kv.push(config_kv(c)?);
                 min_writer = min_writer.max(c.min_writer());
@@ -3776,6 +3804,8 @@ impl Ontology {
                 reindex: planned.reindex.clone(),
                 renames,
                 min_writer,
+                // Migrations move and restore stored data (D6).
+                replay: true,
                 ..Default::default()
             };
             Ok((planned.mutations, extra, (SchemaVersionInfo::from(&sv), planned.plan)))

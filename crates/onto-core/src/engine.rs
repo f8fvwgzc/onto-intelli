@@ -234,8 +234,14 @@ pub(crate) struct Extra {
     pub timers: Vec<(String, i64, Value)>,
     /// Raise the store's required writer version in the same commit
     /// ([`WriteBatch::min_writer`]): set wherever a schema document that
-    /// [uses typed features](Schema::uses_typed_features) is stored.
+    /// [uses typed features](Schema::uses_typed_features), or a change set
+    /// that declares them (a schema version, a proposal), is stored.
     pub min_writer: Option<i32>,
+    /// The mutations replay stored data (a schema migration, an action
+    /// undo, an entity merge): the typed ontology's value rules are skipped,
+    /// every older check still applies (docs/design/TYPED.md D6). Set only
+    /// by those paths, never from a request.
+    pub replay: bool,
 }
 
 impl Extra {
@@ -1308,9 +1314,11 @@ impl Ontology {
             }));
             (muts, moved)
         };
+        // The duplicate's stored values move to the kept object (D6).
         let extra = Extra {
             kv: vec![("redirect".into(), dup.clone(), json!(keep))],
             redirects: vec![(dup.clone(), keep.clone())],
+            replay: true,
             ..Default::default()
         };
         let res = self.apply_inner(ctx, muts, extra)?;
@@ -1345,16 +1353,17 @@ impl Ontology {
     }
 
     /// Validate `muts` against `schema` on a copy-on-write overlay without
-    /// writing anything (dry runs).
+    /// writing anything (dry runs). `replay` as [`Extra::replay`].
     pub(crate) fn stage_only(
         &self,
         g: &Graph,
         schema: &Schema,
         ctx: &ActionContext,
         muts: Vec<Mutation>,
+        replay: bool,
     ) -> Result<(WriteBatch, Vec<Id>)> {
         let now = now_ms();
-        let mut st = Stage::new(g);
+        let mut st = Stage::new(g, replay);
         let mut events = Vec::new();
         let mut touched = Vec::new();
         for m in muts {
@@ -1375,7 +1384,7 @@ impl Ontology {
         let applied = muts.len();
         let schema = extra.schema.as_ref().map(|(s, _)| s.clone()).unwrap_or_else(|| self.schema());
         let staged = {
-            let mut st = Stage::new(g);
+            let mut st = Stage::new(g, extra.replay);
             let mut events = Vec::new();
             let mut touched = Vec::new();
             for m in muts {
@@ -1673,7 +1682,12 @@ impl Ontology {
                 {
                     return Err(Error::Conflict(format!("{id} already exists as a {}", ex.kind)));
                 }
-                schema.validate_entity(&kind, input.state.as_deref(), &input.props, existing.is_none(), strict)?;
+                let (state, creating) = (input.state.as_deref(), existing.is_none());
+                if st.replay {
+                    schema.validate_replayed_entity(&kind, state, &input.props, creating, strict)?;
+                } else {
+                    schema.validate_entity(&kind, state, &input.props, creating, strict)?;
+                }
                 let provenance = input.provenance.clone().map(|mut p| {
                     if p.at == 0 {
                         p.at = now;
@@ -2066,6 +2080,8 @@ struct Stage<'g> {
     order: Vec<Id>,
     link_put: HashMap<LinkKey, Link>,
     link_del: HashSet<LinkKey>,
+    /// The batch replays stored data ([`Extra::replay`]).
+    replay: bool,
 }
 
 struct Staged {
@@ -2074,8 +2090,8 @@ struct Staged {
 }
 
 impl<'g> Stage<'g> {
-    fn new(g: &'g Graph) -> Self {
-        Self { g, ents: HashMap::new(), order: Vec::new(), link_put: HashMap::new(), link_del: HashSet::new() }
+    fn new(g: &'g Graph, replay: bool) -> Self {
+        Self { g, ents: HashMap::new(), order: Vec::new(), link_put: HashMap::new(), link_del: HashSet::new(), replay }
     }
 
     fn entity(&self, id: &str) -> Option<&Entity> {

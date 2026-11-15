@@ -155,6 +155,14 @@ pub(crate) fn pattern_regex(p: &str) -> std::result::Result<std::sync::Arc<regex
     Ok(r)
 }
 
+/// A `min` or `max` bound for messages: plainly (`150`, `0.5`), or in
+/// exponent form (`1e300`, `1.5e-7`) when it is so large or so small that
+/// plain digits would run to hundreds of characters.
+fn fmt_bound(b: f64) -> String {
+    let m = b.abs();
+    if m != 0.0 && !(1e-6..1e15).contains(&m) { format!("{b:e}") } else { format!("{b}") }
+}
+
 impl PropertyDef {
     /// Does `value` fit this definition? `null` always fits (it means unset).
     /// With `items`, a list's elements must each fit the element definition
@@ -240,7 +248,7 @@ impl PropertyDef {
             PropType::Date => "date (YYYY-MM-DD)".to_string(),
             other => other.name().to_string(),
         };
-        match (self.min, self.max) {
+        match (self.min.map(fmt_bound), self.max.map(fmt_bound)) {
             (Some(lo), Some(hi)) => out.push_str(&format!(" between {lo} and {hi}")),
             (Some(lo), None) => out.push_str(&format!(" of at least {lo}")),
             (None, Some(hi)) => out.push_str(&format!(" of at most {hi}")),
@@ -260,11 +268,18 @@ impl PropertyDef {
     /// rule that existed before them? Those refusals carry
     /// `[check: bad_value]`; the others keep their text.
     pub fn refused_by_typed_rule(&self, value: &Value) -> bool {
-        if self.ty == PropType::Date {
-            return true;
+        self.accepts_untyped(value)
+    }
+
+    /// Does `value` pass the checks that existed before the typed ontology:
+    /// this definition without `min`, `max` and `items`, where any value fits
+    /// a `date` (no check existed for it)? Replays are judged by these
+    /// alone (docs/design/TYPED.md D6).
+    pub fn accepts_untyped(&self, value: &Value) -> bool {
+        if !self.uses_typed_features() {
+            return self.accepts(value);
         }
-        let before = PropertyDef { min: None, max: None, items: None, ..self.clone() };
-        before.accepts(value)
+        self.ty == PropType::Date || PropertyDef { min: None, max: None, items: None, ..self.clone() }.accepts(value)
     }
 
     /// Does this definition use a field added by the typed ontology (`date`,
@@ -407,9 +422,11 @@ pub struct LinkBacking {
 
 impl ObjectType {
     /// Layer an extension onto this type: properties, interfaces, derived
-    /// properties and constraints are added; non-empty lists replace (a
-    /// non-empty `unique` too); `closed` is set when the layer sets it; a
-    /// non-empty `instruction` replaces.
+    /// properties and constraints are added; `unique` tuples are added too,
+    /// skipping tuples already present (as `constraints.unique` does), so a
+    /// layer never drops an enforced tuple; other non-empty lists replace;
+    /// `closed` is set when the layer sets it; a non-empty `instruction`
+    /// replaces.
     pub fn merge(&mut self, other: ObjectType) {
         if !other.description.is_empty() {
             self.description = other.description;
@@ -449,8 +466,10 @@ impl ObjectType {
         if other.backing.is_some() {
             self.backing = other.backing;
         }
-        if !other.unique.is_empty() {
-            self.unique = other.unique;
+        for tuple in other.unique {
+            if !self.unique.contains(&tuple) {
+                self.unique.push(tuple);
+            }
         }
         if other.closed {
             self.closed = true;
@@ -484,6 +503,14 @@ pub struct InterfaceType {
     /// Relations every implementer must be allowed to use as the source.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<String>,
+}
+
+impl InterfaceType {
+    /// Does a property of this interface use a field added by the typed
+    /// ontology?
+    pub fn uses_typed_features(&self) -> bool {
+        self.properties.values().any(PropertyDef::uses_typed_features)
+    }
 }
 
 /// Business vocabulary: words people use for kinds and relations.
@@ -1368,9 +1395,9 @@ impl Schema {
     /// writer fence ([`min_writer`](Self::min_writer)).
     pub fn uses_typed_features(&self) -> bool {
         self.object_types.values().any(ObjectType::uses_typed_features)
-            || self.interfaces.values().any(|i| i.properties.values().any(PropertyDef::uses_typed_features))
+            || self.interfaces.values().any(InterfaceType::uses_typed_features)
             || self.link_types.values().any(LinkType::uses_typed_features)
-            || self.shapes.values().any(|s| s.properties.iter().any(|p| p.datatype == Some(PropType::Date)))
+            || self.shapes.values().any(Shape::uses_typed_features)
     }
 
     /// The writer version a store holding this schema must require
@@ -1472,6 +1499,9 @@ impl Schema {
         }
     }
 
+    /// Check a write's input: the kind (under `strict`), the state, every
+    /// non-null property value, and on create the required properties. A
+    /// value refused by a typed-ontology rule carries `[check: bad_value]`.
     pub fn validate_entity(
         &self,
         kind: &str,
@@ -1479,6 +1509,35 @@ impl Schema {
         props: &Map<String, Value>,
         creating: bool,
         strict: bool,
+    ) -> Result<()> {
+        self.judge_entity(kind, state, props, creating, strict, false)
+    }
+
+    /// [`validate_entity`](Self::validate_entity) for a replay: a write that
+    /// moves or restores stored data (a schema migration, an action undo, an
+    /// entity merge). The typed ontology's value rules (`date`, `items`,
+    /// `min`, `max`) are skipped and every older check still applies, so
+    /// data accepted before such a rule was declared does not block the
+    /// replay (docs/design/TYPED.md D6).
+    pub fn validate_replayed_entity(
+        &self,
+        kind: &str,
+        state: Option<&str>,
+        props: &Map<String, Value>,
+        creating: bool,
+        strict: bool,
+    ) -> Result<()> {
+        self.judge_entity(kind, state, props, creating, strict, true)
+    }
+
+    fn judge_entity(
+        &self,
+        kind: &str,
+        state: Option<&str>,
+        props: &Map<String, Value>,
+        creating: bool,
+        strict: bool,
+        replay: bool,
     ) -> Result<()> {
         let Some(ty) = self.object_types.get(kind) else {
             return if strict {
@@ -1506,7 +1565,8 @@ impl Schema {
                 }
                 continue;
             };
-            if !def.accepts(value) {
+            let fits = if replay { def.accepts_untyped(value) } else { def.accepts(value) };
+            if !fits {
                 let msg = format!("{kind}.{name} must be {}, got {value}", def.expected());
                 return Err(if def.refused_by_typed_rule(value) {
                     Error::violation("bad_value", msg)
@@ -1727,7 +1787,7 @@ fn check_typed_property(def: &PropertyDef) -> std::result::Result<(), String> {
     if let (Some(lo), Some(hi)) = (def.min, def.max)
         && lo > hi
     {
-        return Err(format!("min {lo} is above max {hi}"));
+        return Err(format!("min {} is above max {}", fmt_bound(lo), fmt_bound(hi)));
     }
     Ok(())
 }
@@ -2103,6 +2163,12 @@ mod tests {
         assert!(top.accepts(&json!(u64::MAX)));
         let huge = prop("type = 'int'\nmax = 1e300");
         assert!(huge.accepts(&json!(u64::MAX)) && huge.accepts(&json!(i64::MIN)));
+        // Extreme bounds read in exponent form, not as hundreds of digits.
+        assert_eq!(huge.expected(), "int of at most 1e300");
+        assert_eq!(prop("type = 'float'\nmin = -1e300\nmax = 1.5e-7").expected(), "float between -1e300 and 1.5e-7");
+        assert_eq!(top.expected(), "int of at least 9.223372036854776e18");
+        assert_eq!(prop("type = 'float'\nmin = 0\nmax = 0.000001").expected(), "float between 0 and 0.000001");
+        assert_eq!(prop("type = 'int'\nmax = 999999999999999").expected(), "int of at most 999999999999999");
         let float = prop("type = 'float'\nmin = -1.5");
         assert_eq!(float.expected(), "float of at least -1.5");
         assert!(float.accepts(&json!(-1.5)) && float.accepts(&json!(3)) && !float.accepts(&json!(-1.6)));
@@ -2131,6 +2197,34 @@ mod tests {
         let any = prop("type = 'list'");
         assert!(any.accepts(&json!([null, 1, "x", [2]])));
         assert_eq!(any.expected(), "list");
+    }
+
+    #[test]
+    fn replays_skip_the_typed_value_rules_but_keep_the_older_ones() {
+        let s = Schema::from_toml(
+            "[object_types.a]\nstates = ['on']\nproperties.n = { type = 'int', min = 0, required = true }\n\
+             properties.d = { type = 'date' }\nproperties.xs = { type = 'list', items = 'string' }\n\
+             properties.e = { type = 'enum', values = ['x'] }\n",
+        )
+        .unwrap();
+        let props = |v: Value| v.as_object().cloned().unwrap();
+        let legacy = props(json!({ "n": -5, "d": "soon", "xs": [1, null] }));
+        let e = s.validate_entity("a", None, &legacy, false, false).unwrap_err();
+        assert_eq!(e.check(), Some("bad_value"), "{e}");
+        s.validate_replayed_entity("a", None, &legacy, false, false).unwrap();
+        // Checks older than the typed ontology still bind a replay, with their text.
+        for (bad, text) in [
+            (json!({ "n": "many" }), r#"invalid: a.n must be int of at least 0, got "many""#),
+            (json!({ "xs": "x" }), r#"invalid: a.xs must be list of string, got "x""#),
+            (json!({ "e": "y" }), r#"invalid: a.e must be one of x, got "y""#),
+        ] {
+            let e = s.validate_replayed_entity("a", None, &props(bad), false, false).unwrap_err();
+            assert_eq!((e.to_string().as_str(), e.check()), (text, None));
+        }
+        let e = s.validate_replayed_entity("a", Some("off"), &Map::new(), false, false).unwrap_err();
+        assert!(e.to_string().contains("state 'off' is not valid"), "{e}");
+        let e = s.validate_replayed_entity("a", None, &props(json!({ "d": "soon" })), true, false).unwrap_err();
+        assert_eq!(e.to_string(), "invalid: a.n is required");
     }
 
     fn compile_err(toml_text: &str) -> String {
@@ -2272,8 +2366,18 @@ mod tests {
             (vec![vec!["x".to_string()]], true, "Create one per x.")
         );
         s.extend_toml("[object_types.a]\nunique = [['y']]\ninstruction = 'Per y.'\nclosed = false\n").unwrap();
+        let tuples = |names: &[&[&str]]| -> Vec<Vec<String>> {
+            names.iter().map(|t| t.iter().map(|m| m.to_string()).collect()).collect()
+        };
         let a = &s.object_types["a"];
-        assert_eq!((a.unique.clone(), a.closed, a.instruction.as_str()), (vec![vec!["y".to_string()]], true, "Per y."));
+        assert_eq!(
+            (a.unique.clone(), a.closed, a.instruction.as_str()),
+            (tuples(&[&["x"], &["y"]]), true, "Per y."),
+            "a layer adds unique tuples and never drops the earlier ones"
+        );
+        // A layer that restates a tuple does not repeat it.
+        s.extend_toml("[object_types.a]\nunique = [['y'], ['x', 'y']]\n").unwrap();
+        assert_eq!(s.object_types["a"].unique, tuples(&[&["x"], &["y"], &["x", "y"]]));
     }
 
     #[test]

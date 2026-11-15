@@ -82,7 +82,7 @@ any of them raises the store's writer version ([STORAGE.md](STORAGE.md#upgrades-
 | property | `type = "date"` | a string of exactly the form `YYYY-MM-DD` that names a real calendar day. Connector rows and a `convert` migration turn a date or date-time string, or epoch milliseconds, into its UTC day |
 | property | `items` | the element type of a `list`: `string`, `text`, `int`, `float`, `bool`, `timestamp`, `date` or `enum` (with `values`). `values`, `pattern`, `max_length`, `min` and `max` then describe each element, and a `null` element is refused. Without `items` a list holds anything, as before |
 | property | `min`, `max` | inclusive, finite bounds on an `int`, a `float`, or each element of a list of int or float. `1` and `1.0` are the same bound. Integers are compared exactly, never rounded |
-| object type | `unique = [["email"], ["tracker", "number"]]` | property tuples that no two objects of the type or its subtypes may share in a workspace. Members are properties of the type (own, inherited or from an interface) of type string, text, int, bool, enum, date or timestamp. Not allowed on a type synced from a table, or on one with a synced subtype. Distinct from `constraints.unique`, which the quality report only measures |
+| object type | `unique = [["email"], ["tracker", "number"]]` | property tuples that no two objects of the type or its subtypes may share in a workspace. Members are properties of the type (own, inherited or from an interface) of type string, text, int, bool, enum, date or timestamp. Not allowed on a type synced from a table, or on one with a synced subtype. A schema file layer adds its tuples to the earlier ones (a tuple already present is not repeated). Distinct from `constraints.unique`, which the quality report only measures |
 | object type | `closed = true` | refuse properties that neither the type, its ancestors nor its interfaces declare |
 | object type, link type | `instruction` | guidance for agents (when to create one or assert the relation, and when not to), at most 1,000 characters |
 | link type | `properties` | typed properties of the link itself (`since`, `role`, ...), declared like object type properties |
@@ -91,7 +91,11 @@ any of them raises the store's writer version ([STORAGE.md](STORAGE.md#upgrades-
 
 Writes are judged against `date`, `items`, `min` and `max` today. Such a
 refusal ends in `[check: bad_value]`, which `Error::check()` reads back; a
-value of the wrong JSON type keeps the refusal text it always had. The
+value of the wrong JSON type keeps the refusal text it always had. Writes
+that move or restore stored data (schema migrations, action undo, entity
+merge) skip these rules and still pass every older check, so values stored
+before a rule was declared do not block them (TYPED.md D6); the plan judges
+the values a migration writes (`set_default`, `convert`). The
 other declarations are checked when the schema compiles; judging writes
 against them is the next step of phase 1 (TYPED.md section 6).
 

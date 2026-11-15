@@ -139,6 +139,12 @@ impl ShapePath {
 }
 
 impl Shape {
+    /// Does a property shape name the `date` datatype, which the typed
+    /// ontology added (docs/design/TYPED.md D8)?
+    pub fn uses_typed_features(&self) -> bool {
+        self.properties.iter().any(|p| p.datatype == Some(PropType::Date))
+    }
+
     /// Default ids for property shapes that have none, `<shape>/<index>`.
     pub(crate) fn normalize(&mut self, name: &str) {
         for (i, p) in self.properties.iter_mut().enumerate() {

@@ -1669,9 +1669,11 @@ impl Ontology {
         } else {
             format!("undone by {}", ctx.principal.id)
         });
+        // The inverse restores the values stored before the action (D6).
         let extra = Extra {
             kv: vec![(RECEIPTS.into(), r.id.clone(), serde_json::to_value(&r)?)],
             redirects: Vec::new(),
+            replay: true,
             ..Default::default()
         };
         self.apply_inner(ctx, muts, extra)?;

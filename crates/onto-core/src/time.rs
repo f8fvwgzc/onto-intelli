@@ -37,13 +37,16 @@ pub fn is_date(s: &str) -> bool {
 }
 
 /// The UTC calendar day (`YYYY-MM-DD`) of a date or date-time string (any
-/// form [`parse_ts`] reads) or of epoch milliseconds; `None` for anything else.
+/// form [`parse_ts`] reads) or of epoch milliseconds; `None` for anything
+/// else, including an instant whose UTC day falls outside the years 0000 to
+/// 9999 (no `YYYY-MM-DD` names it).
 pub fn date_of(value: &serde_json::Value) -> Option<String> {
-    match value {
-        serde_json::Value::Number(n) => n.as_i64().map(fmt_date),
-        serde_json::Value::String(s) => parse_ts(s).map(fmt_date),
+    let ms = match value {
+        serde_json::Value::Number(n) => n.as_i64(),
+        serde_json::Value::String(s) => parse_ts(s),
         _ => None,
-    }
+    }?;
+    Some(fmt_date(ms)).filter(|d| is_date(d))
 }
 
 /// Milliseconds since the epoch of an ISO 8601 / RFC 3339 date or date-time
@@ -193,6 +196,19 @@ mod tests {
         assert_eq!(date_of(&serde_json::json!("2026-10-17")).as_deref(), Some("2026-10-17"));
         assert_eq!(date_of(&serde_json::json!("next friday")), None);
         assert_eq!(date_of(&serde_json::json!(true)), None);
+    }
+
+    #[test]
+    fn instants_outside_four_digit_years_have_no_date() {
+        let day = |v: serde_json::Value| date_of(&v);
+        assert_eq!(day(serde_json::json!("0000-01-01")).as_deref(), Some("0000-01-01"));
+        assert_eq!(day(serde_json::json!("9999-12-31T23:59:59Z")).as_deref(), Some("9999-12-31"));
+        for far in [1_000_000_000_000_000_i64, i64::MAX, i64::MIN, -62_167_219_200_001] {
+            assert_eq!(day(serde_json::json!(far)), None, "{far} ms ({})", fmt_ts(far));
+        }
+        // An offset can push a four-digit date-time across a year boundary.
+        assert_eq!(day(serde_json::json!("0000-01-01T00:30:00+01:00")), None);
+        assert_eq!(day(serde_json::json!("9999-12-31T23:30:00-01:00")), None);
     }
 
     #[test]

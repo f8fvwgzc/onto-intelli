@@ -144,8 +144,12 @@ declaration (a `date` property, `items`, `min` or `max`; an object type's
 and docs/design/TYPED.md D8) raises `head.min_writer` to 2 in the same
 transaction (`GREATEST`, so it never falls). That covers `schema.apply`,
 approved proposals, file imports, reverts, undo, pack installs, the first
-version of a tenant and config-mode file changes. A build older than this
-one then refuses every state-changing write on the tenant with
+version of a tenant and config-mode file changes. Storing a change set that
+declares one raises it too, even before the schema holds it: a schema
+version's `changes`, and a schema proposal whenever it is filed, reviewed
+or otherwise rewritten (an older build would drop the typed fields from the
+proposal it rewrites, and approving it would commit the change without
+them). A build older than this one then refuses every state-changing write on the tenant with
 `unavailable: tenant requires a newer onto-intelli (writer version 2; …)`,
 instead of writing past rules it does not judge or storing a schema without
 the declarations. Removing the declarations later does not lower it.
@@ -156,6 +160,8 @@ Upgrade every replica before the first typed declaration. To roll back:
    without the new fields, and retype `date` properties (to `string`, which
    keeps every value), so the head schema uses none of them. An older build
    cannot read a head version that still holds a `date` property at all.
+   Reject the open proposals that declare typed fields too: an older build
+   would approve them without those fields.
 2. As the operator, run `UPDATE <tenant schema>.head SET min_writer = 1;`
    (for example `UPDATE onto_acme.head SET min_writer = 1;`). This step is
    deliberately manual. `MemoryStore::set_min_writer` does the same for an

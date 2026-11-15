@@ -1,8 +1,9 @@
 //! The typed ontology, stage 1 (docs/design/TYPED.md): what the new
 //! declarations leave alone (built-in packages, documents stored before
-//! them), the `date` type where the code coerces and compares by type, and
-//! the writer fence (D8) on the in-memory store and on PostgreSQL (`pg`,
-//! when a test database is set; see `common`).
+//! them), the `date` type where the code coerces and compares by type,
+//! replays that move values stored before a rule (D6), and the writer fence
+//! (D8) on the in-memory store and on PostgreSQL (`pg`, when a test
+//! database is set; see `common`).
 
 mod common;
 
@@ -10,12 +11,15 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 
+use onto_core::action_types::ApplyOptions;
 use onto_core::explorer::{ExploreSpec, Filter, FilterOp};
 use onto_core::live_schema::{SchemaMode, diff, fingerprint};
+use onto_core::proposals::ProposalInput;
 use onto_core::schema::{PACKAGES, PropertyDef, TYPED_WRITER};
-use onto_core::store::{MemoryStore, Store, WRITER_VERSION};
+use onto_core::store::{MemoryStore, Snapshot, Store, StoreStats, VersionRecord, WRITER_VERSION, WriteBatch};
 use onto_core::{
-    ActionContext, Entity, EntityInput, Error, Mutation, Ontology, OntologyOptions, Principal, Schema, SchemaChangeSet,
+    ActionContext, Entity, EntityInput, Error, Event, EventFilter, Mutation, Ontology, OntologyOptions, Principal,
+    Schema, SchemaChangeSet,
 };
 
 fn admin() -> Principal {
@@ -181,6 +185,12 @@ fn connector_coercion_turns_dates_into_calendar_days() {
     assert_eq!(coerce(json!("next friday")), None);
     assert_eq!(coerce(json!(true)), None);
     assert_eq!(coerce(Value::Null), Some(Value::Null));
+    // An instant outside the years 0000 to 9999 has no YYYY-MM-DD: cleared,
+    // not turned into a string the property refuses (which would drop the row).
+    for far in [json!(1_000_000_000_000_000_i64), json!(i64::MAX), json!(i64::MIN), json!("0000-01-01T00:30:00+01:00")]
+    {
+        assert_eq!(coerce(far.clone()), None, "{far}");
+    }
 }
 
 #[test]
@@ -257,6 +267,114 @@ fn writes_refuse_values_outside_the_new_property_rules() {
     assert_eq!(e.to_string(), r#"invalid: service.replicas must be int between 1 and 9, got "many""#);
 }
 
+/// Enterprise with `service.replicas` (an int with no range yet) and an
+/// action that sets it.
+fn replica_schema() -> Schema {
+    let mut s = Schema::enterprise();
+    s.extend_toml(
+        r#"
+[object_types.service]
+properties.replicas = { type = "int" }
+
+[action_types.scale]
+description = "Run three replicas of a service."
+risk = "low"
+parameters.service = { type = "entity", kinds = ["service"], required = true }
+
+[[action_types.scale.effects]]
+patch = { id = "{service}", props = { replicas = 3 } }
+"#,
+    )
+    .unwrap();
+    s
+}
+
+/// A memory store that opens holding `.1`: data stored before the schema
+/// in force, which no write of this build judged (a config-mode file change
+/// that adds a range leaves such data, for one).
+struct Seeded(MemoryStore, Vec<Entity>);
+
+impl Store for Seeded {
+    fn load(&self) -> onto_core::Result<Snapshot> {
+        Ok(Snapshot { entities: self.1.clone(), ..Default::default() })
+    }
+    fn write(&self, batch: &WriteBatch) -> onto_core::Result<u64> {
+        self.0.write(batch)
+    }
+    fn events(&self, filter: &EventFilter) -> onto_core::Result<Vec<Event>> {
+        self.0.events(filter)
+    }
+    fn kv_put(&self, ns: &str, key: &str, value: &Value, expires_at: Option<i64>) -> onto_core::Result<()> {
+        self.0.kv_put(ns, key, value, expires_at)
+    }
+    fn kv_get(&self, ns: &str, key: &str) -> onto_core::Result<Option<Value>> {
+        self.0.kv_get(ns, key)
+    }
+    fn kv_delete(&self, ns: &str, key: &str) -> onto_core::Result<()> {
+        self.0.kv_delete(ns, key)
+    }
+    fn kv_scan(&self, ns: &str, prefix: &str) -> onto_core::Result<Vec<(String, Value)>> {
+        self.0.kv_scan(ns, prefix)
+    }
+    fn stats(&self) -> onto_core::Result<StoreStats> {
+        self.0.stats()
+    }
+    fn versions(&self, id: &str, limit: usize) -> onto_core::Result<Vec<VersionRecord>> {
+        self.0.versions(id, limit)
+    }
+    fn versions_since(&self, since: i64, limit: usize) -> onto_core::Result<Vec<VersionRecord>> {
+        self.0.versions_since(since, limit)
+    }
+}
+
+/// A stored service, with `replicas` when given.
+fn stored_service(key: &str, replicas: Option<i64>) -> Entity {
+    Entity {
+        id: format!("service:{key}"),
+        kind: "service".into(),
+        workspace: "default".into(),
+        title: key.into(),
+        state: None,
+        props: replicas.map(|n| Map::from_iter([("replicas".to_string(), json!(n))])).unwrap_or_default(),
+        aliases: Vec::new(),
+        provenance: None,
+        created_at: 1,
+        updated_at: 1,
+        revision: 1,
+    }
+}
+
+#[test]
+fn replays_move_values_stored_before_a_range_was_declared() {
+    let legacy = vec![stored_service("a", Some(-5)), stored_service("dup", Some(-5)), stored_service("keep", None)];
+    let mut ranged = replica_schema();
+    ranged.extend_toml("[object_types.service]\nproperties.replicas = { type = 'int', min = 1 }\n").unwrap();
+    let store = Arc::new(Seeded(MemoryStore::default(), legacy));
+    let o = Ontology::open(ranged, store, OntologyOptions::default()).unwrap();
+    let replicas = |id: &str| o.get(&admin(), id).unwrap().props.get("replicas").cloned();
+    assert_eq!(replicas("service:a"), Some(json!(-5)));
+    // A new write is judged by the range.
+    let e = o.upsert(&ctx(), EntityInput::new("service", "c", "C").prop("replicas", -7)).unwrap_err();
+    assert_eq!(e.check(), Some("bad_value"), "{e}");
+    // Replays are not (D6): an entity merge moves the duplicate's value...
+    o.merge(&ctx(), "service:keep", "service:dup").unwrap();
+    assert_eq!(replicas("service:keep"), Some(json!(-5)));
+    // ...an action undo restores the value the action replaced...
+    let params = json!({ "service": "service:a" }).as_object().cloned().unwrap();
+    let r = o.apply_action(&ctx(), "scale", &params, ApplyOptions::default()).unwrap();
+    assert_eq!((r.status.as_str(), replicas("service:a")), ("applied", Some(json!(3))), "{:?}", r.reason);
+    o.undo_action(&ctx(), &r.id, false).unwrap();
+    assert_eq!(replicas("service:a"), Some(json!(-5)));
+    // ...and a schema migration re-creates objects with their stored values.
+    let rename = set(json!({ "changes": [
+        { "op": "rename_property", "object_type": "service", "from": "replicas", "to": "instances" } ] }));
+    let plan = o.schema_plan(&admin(), &rename).unwrap();
+    assert!(plan.applicable(), "{plan:?}");
+    o.schema_apply(&ctx(), rename).unwrap();
+    assert_eq!(o.get(&admin(), "service:a").unwrap().props.get("instances"), Some(&json!(-5)));
+    assert_eq!(o.get(&admin(), "service:keep").unwrap().props.get("instances"), Some(&json!(-5)));
+}
+
 // ── the writer fence (D8) ────────────────────────────────────────────────
 
 fn open_memory(schema: Schema, opts: OntologyOptions) -> (Ontology, Arc<MemoryStore>) {
@@ -319,6 +437,45 @@ fn a_schema_without_typed_declarations_never_raises_the_fence() {
     let undo = o.schema_undo(&ctx(), o.schema_version(), Vec::new(), false).unwrap();
     assert!(undo.applied.is_some());
     assert_eq!(store.min_writer().unwrap(), 0);
+}
+
+#[test]
+fn change_sets_that_declare_typed_fields_need_the_typed_writer() {
+    for (change, typed) in [
+        (json!({ "op": "put_property", "object_type": "service", "name": "d", "def": { "type": "date" } }), true),
+        (json!({ "op": "put_object_type", "name": "x", "def": { "closed": true } }), true),
+        (json!({ "op": "put_link_type", "name": "r", "def": { "from": ["a"], "to": ["b"], "card": "0..1" } }), true),
+        (
+            json!({ "op": "put_interface", "name": "i", "def": { "properties": { "n": { "type": "int", "max": 3 } } } }),
+            true,
+        ),
+        (
+            json!({ "op": "put_shape", "name": "s", "def": { "target": "service",
+                "properties": [ { "path": "prop.d", "datatype": "date" } ] } }),
+            true,
+        ),
+        (json!({ "op": "put_property", "object_type": "service", "name": "s", "def": { "type": "string" } }), false),
+        (json!({ "op": "put_object_type", "name": "x", "def": { "description": "X" } }), false),
+        (json!({ "op": "delete_property", "object_type": "service", "name": "launch" }), false),
+    ] {
+        let s = set(json!({ "changes": [change.clone()] }));
+        assert_eq!(s.min_writer(), typed.then_some(TYPED_WRITER), "{change}");
+    }
+}
+
+#[test]
+fn filing_a_typed_proposal_raises_the_fence_before_it_is_approved() {
+    let (o, store) = open_memory(Schema::enterprise(), OntologyOptions::default());
+    let propose = |title: &str, change_set: SchemaChangeSet| {
+        let input = ProposalInput { title: title.into(), rationale: String::new(), change_set, source: None };
+        o.propose_schema(&ctx(), input).unwrap()
+    };
+    propose("A runbook link", plain_change());
+    assert_eq!(store.min_writer().unwrap(), 0, "a proposal without typed declarations leaves it alone");
+    let filed = propose("One account per email", unique_email());
+    assert_eq!(filed.proposal.change_set.min_writer(), Some(TYPED_WRITER));
+    assert_eq!(o.schema_version(), 1, "nothing is applied yet");
+    assert_eq!(store.min_writer().unwrap(), TYPED_WRITER, "an older build would drop `unique` from the proposal");
 }
 
 #[test]

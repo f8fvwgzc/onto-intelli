@@ -1888,7 +1888,7 @@ impl Ontology {
             let can = |e: &Entity| e.workspace == ws && policy::visible(p, e, &g);
             let (muts, findings) = sheet_mutations(&schema, &g, mapping, &sheet, ws, &can)?;
             let n = counts(&muts);
-            self.stage_only(&g, &schema, ctx, muts)?;
+            self.stage_only(&g, &schema, ctx, muts, false)?;
             return Ok(report(n, findings, None));
         }
         let (res, (n, findings)) = self.transact(ctx, |o, g| {
