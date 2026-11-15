@@ -533,6 +533,40 @@ fn the_contract_document_shows_lines_the_engine_accepts() {
 }
 
 #[test]
+fn the_contract_python_reference_refuses_what_the_rust_reference_refuses() {
+    let doc = contract();
+    let python = doc
+        .split("```python\n")
+        .nth(1)
+        .and_then(|rest| rest.split("```").next())
+        .expect("a Python block in the contract");
+    // Its source pattern is the schema's, anchored by `fullmatch`.
+    let t = raw();
+    let schema_pattern = t["object_types"]["code_index"]["properties"]["source"]["pattern"].as_str().unwrap();
+    let shown = python
+        .lines()
+        .find_map(|l| l.strip_prefix("SOURCE = re.compile(r\"").and_then(|r| r.strip_suffix("\")")))
+        .expect("the source pattern in the Python reference");
+    assert_eq!(format!("^{shown}$"), schema_pattern);
+    // Every value the Rust reference refuses as data, the Python reference
+    // refuses too: (kind, identity values, the Python guard for them).
+    let over = "a".repeat(code_graph::MAX_ID_BYTES);
+    let refused: [(&str, Vec<&str>, &str); 6] = [
+        ("code_component", vec!["shop", ""], "\"\" in parts"),
+        ("message_channel", vec!["", "jobs"], "\"\" in parts"),
+        ("code_component", vec!["Shop", "lib"], "not SOURCE.fullmatch(parts[0])"),
+        ("code_table", vec!["shop.eu", "orders"], "not SOURCE.fullmatch(parts[0])"),
+        ("message_channel", vec!["shop", "events:"], "oid.endswith(\":\")"),
+        ("api_endpoint", vec!["shop", "GET", &over], "len(oid.encode(\"utf-8\")) > 256"),
+    ];
+    for (kind, parts, guard) in refused {
+        assert!(code_graph::id(kind, &parts).is_err(), "{kind} {parts:?}");
+        assert!(python.contains(guard), "the Python reference lacks {guard:?} for {kind} {parts:?}:\n{python}");
+    }
+    assert!(python.matches("return None  # skip and report").count() >= 2, "{python}");
+}
+
+#[test]
 fn agents_see_the_code_graph_declarations_in_a_compact_rendering() {
     let options = RenderOptions { format: Format::Compact, kinds: vec!["code_component".into()], max_bytes: None };
     let r = dsl::render(&schema(), &options).unwrap();

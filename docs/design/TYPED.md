@@ -639,7 +639,9 @@ Pruning removed things belongs to the future connector.
 - *Preview and projection* are two new optional fields of the existing package metadata, `[pack]`
   (`preview = true`, `projection = 1`). The package carries a `[pack]` table (id, title, version 0.1.0,
   `requires = ["enterprise"]`) but is not an industry pack: it is not in the pack registry or the
-  marketplace. Industry packs serialize as before.
+  marketplace. Industry packs serialize as before. Unknown `[pack]` keys were always ignored, so both
+  fields read leniently: a value of another type (`preview = "beta"`, `projection = "1"`) reads as absent
+  and the layer loads as it did before; the package's own values are pinned by a test.
 - *`in_code_index`* runs from every projected kind (`code_component`, `api_endpoint`, `code_table`,
   `message_channel`), not only components, so an index lists everything it holds and the future connector
   can find what a new run lacks. It and `indexes_repository` are closed, carry no properties and are
@@ -653,6 +655,8 @@ Pruning removed things belongs to the future connector.
 - *Control characters* (Unicode category Cc, U+0000 to U+001F and U+007F to U+009F) escape to `%XX` per
   UTF-8 byte, so U+0085 is `%C2%85`. `onto_core::code_graph::id` also refuses an unknown kind, the wrong
   number of parts, an empty part and an invalid `source`; for valid input it is exactly the recipe.
+  docs/CODE_GRAPH.md names the two data refusals (empty value, invalid `source`) as recipe step 6, and its
+  Python reference returns `None` for them too.
 - *Ids ending with `:`* are refused by the engine (`invalid id`), and the recipe never escapes `:`, so a
   last key part such as a channel `events:` gives one. `code_graph::id` refuses such an id beside the
   256-byte limit, and the exporter skips and reports the node like a long one. The escaping is unchanged.
@@ -662,6 +666,10 @@ Pruning removed things belongs to the future connector.
   ingest` stops at a refused chunk and leaves the earlier chunks applied). An object skipped for its id
   takes its edges with it. A property the exporter does not know for a run is sent as `null`, which
   removes the earlier run's value (upserts merge).
+- *Open before projection 1 is frozen:* `api_endpoint.http_method` carries the pattern `^[A-Z]{1,16}$`
+  (documented in docs/CODE_GRAPH.md), which refuses a wildcard such as `*` and with it the whole ingest
+  chunk. It has not been checked against the method values lge emits; the package is a preview so that
+  this can still change.
 - *Existing test scoped:* `builtin_packages_serialize_without_any_typed_key` (tests/typed.rs, stage 1)
   asserted that no built-in package uses a typed declaration. This package must, so the test now keeps
   every assertion for every package that predates the typed ontology and checks, for `code-graph`, that

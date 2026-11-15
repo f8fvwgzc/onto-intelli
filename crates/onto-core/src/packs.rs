@@ -148,13 +148,39 @@ pub struct PackMeta {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub sample_note: String,
     /// A preview: its names and shapes may still change in a later version.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// A value that is not a boolean reads as `false` ([`lenient`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not", deserialize_with = "lenient")]
     pub preview: bool,
     /// For a vocabulary another engine writes into (`builtin:code-graph`),
     /// the version of that engine's projection it follows, never the
-    /// engine's storage schema version.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// engine's storage schema version. A value that is not a `u32` reads
+    /// as absent ([`lenient`]).
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub projection: Option<u32>,
+}
+
+/// A `[pack]` value of the expected type, or any other value.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Lenient<T> {
+    Typed(T),
+    Other(serde::de::IgnoredAny),
+}
+
+/// Read a `[pack]` field added after layers could already carry the key:
+/// a value of the expected type is kept, any other value reads as the
+/// default. Unknown `[pack]` keys were always ignored, so a layer whose
+/// `[pack]` table holds `preview = "beta"` or `projection = "1"` loads as
+/// it did before those fields existed.
+fn lenient<'de, D, T>(d: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(match Lenient::<T>::deserialize(d)? {
+        Lenient::Typed(v) => v,
+        Lenient::Other(_) => T::default(),
+    })
 }
 
 /// A registered pack: its metadata, schema layer and sample data.
@@ -972,6 +998,35 @@ mod tests {
         assert!(err("[pack]\nid = 'x'\ntitle = 'X'\nversion = '1.0'\n").contains("MAJOR.MINOR.PATCH"));
         assert!(err("[pack]\nid = 'x'\ntitle = 'X'\nversion = '1.0.0'\nrequires = ['x']\n").contains("cannot require"));
         assert!(err("[pack]\nid = 'x'\ntitle = 'X'\nversion = '1.0.0'\nrequires = 'enterprise'\n").contains("pack"));
+    }
+
+    #[test]
+    fn preview_and_projection_of_another_type_read_as_absent() {
+        let meta = |extra: &str| {
+            parse_meta(&format!("[pack]\nid = 'x'\ntitle = 'X'\nversion = '1.0.0'\n{extra}"))
+                .unwrap_or_else(|e| panic!("{extra:?}: {e}"))
+        };
+        let typed = meta("preview = true\nprojection = 1\n");
+        assert_eq!((typed.preview, typed.projection), (true, Some(1)));
+        for other in [
+            "preview = 'beta'\nprojection = '1'\n",
+            "preview = 1\nprojection = -1\n",
+            "preview = [true]\nprojection = 1.5\n",
+            "preview = { on = true }\nprojection = 4294967296\n",
+            "preview = 1979-05-27\nprojection = true\n",
+        ] {
+            let m = meta(other);
+            assert_eq!((m.preview, m.projection), (false, None), "{other:?}");
+        }
+        let absent = meta("");
+        assert_eq!((absent.preview, absent.projection), (false, None));
+        // JSON (the pack API) reads the same way, and a typed value round-trips.
+        let json = serde_json::to_value(&typed).unwrap();
+        assert_eq!((&json["preview"], &json["projection"]), (&serde_json::json!(true), &serde_json::json!(1)));
+        assert_eq!(serde_json::from_value::<PackMeta>(json).unwrap(), typed);
+        let loose: PackMeta =
+            serde_json::from_value(serde_json::json!({"id": "x", "preview": "yes", "projection": "1"})).unwrap();
+        assert_eq!((loose.preview, loose.projection), (false, None));
     }
 
     #[test]

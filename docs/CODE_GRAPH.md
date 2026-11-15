@@ -110,8 +110,13 @@ store that holds a projection.
 4. The id is `{kind}:{joined}`.
 5. An id must be at most 256 bytes (UTF-8, after escaping) and must not end with `:`; the engine refuses
    both. `:` is never escaped, so a last identity value that ends with `:` (a channel `events:`, a route
-   `/v1/jobs/{id}:`) gives such an id; a `:` anywhere else is kept. The exporter skips and reports any
-   object whose id would be refused, and every edge that touches it.
+   `/v1/jobs/{id}:`) gives such an id; a `:` anywhere else is kept.
+6. The recipe also refuses an empty identity value and a `source` that does not match
+   `^[a-z0-9_-]{1,40}$`. The engine refuses that source, and the patterns refuse an empty method or table
+   name; an empty component path, route or channel name names nothing, although the engine would store
+   it.
+
+The exporter skips and reports any object whose id the recipe refuses, and every edge that touches it.
 
 | Kind | Identity values | Id |
 |---|---|---|
@@ -128,10 +133,14 @@ store that holds a projection.
 | `message_channel` | `shop`, `x` + U+0085 | `message_channel:shop.x%C2%85` |
 
 The reference implementation is `onto_core::code_graph::id(kind, &parts)`; its unit tests pin these
-values. The same recipe in Python:
+values. It also refuses an unknown kind and the wrong number of identity values, which are exporter bugs
+rather than data. The same recipe in Python, which takes the identity values of one of the kinds above:
 
 ```python
+import re
 import unicodedata
+
+SOURCE = re.compile(r"[a-z0-9_-]{1,40}")
 
 def escape(part: str) -> str:
     out = []
@@ -149,6 +158,8 @@ def escape(part: str) -> str:
     return "".join(out)
 
 def object_id(kind: str, parts: list[str]) -> str | None:
+    if "" in parts or not SOURCE.fullmatch(parts[0]):
+        return None  # skip and report
     oid = kind + ":" + ".".join(escape(p) for p in parts)
     if len(oid.encode("utf-8")) > 256 or oid.endswith(":"):
         return None  # skip and report

@@ -2281,6 +2281,18 @@ mod tests {
     }
 
     #[test]
+    fn pack_tables_with_an_untyped_preview_or_projection_still_extend() {
+        // Before `[pack] preview` and `projection` existed, a layer could
+        // carry either key with any value; such a layer still loads.
+        let mut s = Schema::enterprise();
+        s.extend_toml(
+            "[pack]\nid = 'supply'\ntitle = 'Supply chain'\nversion = '1.2.0'\npreview = 'beta'\nprojection = '1'\n[object_types.supplier]\n",
+        )
+        .unwrap();
+        assert!(s.object_types.contains_key("supplier"));
+    }
+
+    #[test]
     fn shapes_merge_and_validate() {
         let mut s = Schema::enterprise();
         s.extend_toml(
