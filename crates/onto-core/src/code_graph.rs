@@ -81,8 +81,10 @@ pub fn escape_part(part: &str) -> String {
 ///
 /// Refused: a kind that is not projected, the wrong number of parts, an
 /// empty part, a first part (the `source`) that is not a valid index name,
-/// and an id longer than [`MAX_ID_BYTES`] bytes (the exporter skips and
-/// reports such an object).
+/// and an id the engine refuses: one longer than [`MAX_ID_BYTES`] bytes, or
+/// one that ends with `:` (the recipe never escapes `:`, so a last part
+/// such as a channel `events:` gives one). The exporter skips and reports
+/// such an object.
 pub fn id(kind: &str, parts: &[&str]) -> Result<String> {
     let names = identity(kind).ok_or_else(|| {
         let kinds: Vec<&str> = KINDS.iter().map(|(k, _)| *k).collect();
@@ -111,6 +113,11 @@ pub fn id(kind: &str, parts: &[&str]) -> Result<String> {
         return Err(Error::invalid(format!(
             "code-graph id: the {kind} id is {} bytes, more than {MAX_ID_BYTES}",
             id.len()
+        )));
+    }
+    if id.ends_with(':') {
+        return Err(Error::invalid(format!(
+            "code-graph id: the {kind} id '{id}' ends with ':', which the engine refuses"
         )));
     }
     Ok(id)
@@ -182,6 +189,25 @@ mod tests {
         // Bytes, not characters: 'é' is two bytes.
         let wide = "é".repeat((MAX_ID_BYTES - prefix) / 2 + 1);
         assert!(id("api_endpoint", &["shop", "GET", &wide]).is_err());
+    }
+
+    #[test]
+    fn ids_ending_with_a_colon_are_refused_because_the_engine_refuses_them() {
+        let e = id("message_channel", &["shop", "events:"]).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "invalid: code-graph id: the message_channel id 'message_channel:shop.events:' ends with ':', \
+             which the engine refuses"
+        );
+        assert!(id("api_endpoint", &["shop", "GET", "/v1/jobs/{id}:"]).is_err());
+        assert!(id("code_table", &["shop", ":"]).is_err());
+        // A ':' anywhere else is kept as it is: the engine takes it.
+        assert_eq!(ok("message_channel", &["shop", "events:created"]), "message_channel:shop.events:created");
+        assert_eq!(
+            ok("api_endpoint", &["shop", "POST", "/v1/jobs/{id}:run"]),
+            "api_endpoint:shop.POST./v1/jobs/{id}:run"
+        );
+        assert_eq!(ok("code_component", &["shop", ":lib"]), "code_component:shop.:lib");
     }
 
     #[test]

@@ -653,10 +653,15 @@ Pruning removed things belongs to the future connector.
 - *Control characters* (Unicode category Cc, U+0000 to U+001F and U+007F to U+009F) escape to `%XX` per
   UTF-8 byte, so U+0085 is `%C2%85`. `onto_core::code_graph::id` also refuses an unknown kind, the wrong
   number of parts, an empty part and an invalid `source`; for valid input it is exactly the recipe.
+- *Ids ending with `:`* are refused by the engine (`invalid id`), and the recipe never escapes `:`, so a
+  last key part such as a channel `events:` gives one. `code_graph::id` refuses such an id beside the
+  256-byte limit, and the exporter skips and reports the node like a long one. The escaping is unchanged.
 - *Line form,* so that "byte-stable" is checkable: keys in a fixed order (`op` first), the keys of `props`
   sorted, `props` left out when empty, no whitespace, raw UTF-8; links sorted by `from`, `rel`, `to`. The
-  `indexes_repository` line needs `repository:{source}` to exist. An object skipped for a long id takes
-  its edges with it.
+  `indexes_repository` line needs `repository:{source}` to exist before the export is applied (`onto
+  ingest` stops at a refused chunk and leaves the earlier chunks applied). An object skipped for its id
+  takes its edges with it. A property the exporter does not know for a run is sent as `null`, which
+  removes the earlier run's value (upserts merge).
 - *Existing test scoped:* `builtin_packages_serialize_without_any_typed_key` (tests/typed.rs, stage 1)
   asserted that no built-in package uses a typed declaration. This package must, so the test now keeps
   every assertion for every package that predates the typed ontology and checks, for `code-graph`, that

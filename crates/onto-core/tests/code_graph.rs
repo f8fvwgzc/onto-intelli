@@ -118,6 +118,9 @@ fn canonical(v: &Value) -> String {
     let mut out = Vec::new();
     for key in order {
         let Some(value) = v.get(*key) else { continue };
+        if *key == "props" && value.as_object().is_some_and(Map::is_empty) {
+            continue;
+        }
         let text = match value.as_object() {
             Some(props) => {
                 let mut keys: Vec<&String> = props.keys().collect();
@@ -282,6 +285,17 @@ fn the_fixture_export_is_in_the_contract_order_and_canonical_form() {
     for (text, v) in &lines {
         assert_eq!(*text, canonical(v), "not in canonical form");
     }
+    // The form is strict: empty props, unsorted props, a key out of order
+    // or whitespace never reproduce themselves.
+    for bad in [
+        r#"{"op":"link","from":"code_table:shop.orders","rel":"in_code_index","to":"code_index:shop","props":{}}"#,
+        r#"{"op":"upsert","id":"code_index:shop","kind":"code_index","title":"shop","props":{"source":"shop","projection":1}}"#,
+        r#"{"op":"upsert","kind":"code_index","id":"code_index:shop","title":"shop","props":{"projection":1,"source":"shop"}}"#,
+        r#"{"op": "link","from":"code_table:shop.orders","rel":"in_code_index","to":"code_index:shop"}"#,
+    ] {
+        let v: Value = serde_json::from_str(bad).unwrap();
+        assert_ne!(canonical(&v), bad, "taken as canonical: {bad}");
+    }
     let (first, rest) = lines.split_first().unwrap();
     assert_eq!((first.1["op"].as_str(), first.1["kind"].as_str()), (Some("upsert"), Some("code_index")));
     let split = rest.iter().position(|(_, v)| v["op"] == "link").unwrap();
@@ -345,6 +359,67 @@ fn the_fixture_export_applies_in_chunks_because_no_link_type_has_a_minimum() {
         o.apply(&ctx(), chunk.to_vec()).unwrap();
     }
     assert_projected(&o);
+}
+
+/// An upsert of a projected object under `id`, holding `parts` as its
+/// identity properties.
+fn projected(kind: &str, id: String, parts: &[&str]) -> Mutation {
+    let names = code_graph::identity(kind).unwrap();
+    let props: Map<String, Value> = names.iter().zip(parts).map(|(n, p)| (n.to_string(), json!(p))).collect();
+    Mutation::Upsert(EntityInput { id: Some(id), kind: kind.into(), props, ..Default::default() })
+}
+
+#[test]
+fn every_id_the_recipe_returns_is_one_the_engine_accepts() {
+    let o = ontology();
+    let prefix = "api_endpoint:shop.GET.".len();
+    let longest = "a".repeat(code_graph::MAX_ID_BYTES - prefix);
+    let accepted: [(&str, Vec<&str>); 7] = [
+        ("code_component", vec!["shop", "."]),
+        ("code_component", vec!["shop", ":lib"]),
+        ("api_endpoint", vec!["shop", "POST", "/v1/jobs/{id}:run"]),
+        ("api_endpoint", vec!["shop", "GET", "/v1/rates/{from}>{to}.json"]),
+        ("api_endpoint", vec!["shop", "GET", &longest]),
+        ("code_table", vec!["shop", "größe"]),
+        ("message_channel", vec!["shop", "jobs\r\n"]),
+    ];
+    for (kind, parts) in accepted {
+        let id = code_graph::id(kind, &parts).unwrap();
+        o.apply(&ctx(), vec![projected(kind, id.clone(), &parts)]).unwrap_or_else(|e| panic!("{id}: {e}"));
+    }
+    // What the recipe refuses, the engine refuses too: the exporter skips
+    // and reports the object instead of losing the chunk that holds it.
+    let over = "a".repeat(code_graph::MAX_ID_BYTES - prefix + 1);
+    let refused: [(&str, Vec<&str>); 3] = [
+        ("message_channel", vec!["shop", "events:"]),
+        ("api_endpoint", vec!["shop", "GET", "/v1/jobs/{id}:"]),
+        ("api_endpoint", vec!["shop", "GET", &over]),
+    ];
+    for (kind, parts) in refused {
+        assert!(code_graph::id(kind, &parts).is_err(), "{kind} {parts:?}");
+        let joined: Vec<String> = parts.iter().map(|p| code_graph::escape_part(p)).collect();
+        let raw = format!("{kind}:{}", joined.join("."));
+        let e = o.apply(&ctx(), vec![projected(kind, raw.clone(), &parts)]).unwrap_err();
+        assert_eq!(e.to_string(), format!("invalid: invalid id '{raw}'"));
+    }
+}
+
+#[test]
+fn a_reexport_without_a_commit_sends_null_and_removes_the_previous_commit() {
+    let o = loaded();
+    o.read(|g, _| assert!(g.get("code_index:shop").expect("the index").props.contains_key("commit")));
+    let line = r#"{"op":"upsert","id":"code_index:shop","kind":"code_index","title":"shop","props":{"commit":null,"dirty":false,"projection":1,"service_depth":2,"source":"shop"}}"#;
+    let reexport: Mutation = serde_json::from_str(line).unwrap();
+    o.apply(&ctx(), vec![reexport.clone()]).unwrap();
+    o.read(|g, _| {
+        let index = g.get("code_index:shop").expect("the index");
+        assert!(index.props.get("commit").is_none(), "{:?}", index.props);
+        assert_eq!(index.props["dirty"], json!(false));
+    });
+    // On a store that has never held the index, the null is no property.
+    let fresh = ontology();
+    fresh.apply(&ctx(), vec![reexport]).unwrap();
+    fresh.read(|g, _| assert!(g.get("code_index:shop").expect("the index").props.get("commit").is_none()));
 }
 
 #[test]

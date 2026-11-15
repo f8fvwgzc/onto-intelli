@@ -108,8 +108,10 @@ store that holds a projection.
    Every other character stays as it is, `/`, `{`, `}` and non-ASCII letters included.
 3. Join the escaped values with `.`.
 4. The id is `{kind}:{joined}`.
-5. An id must be at most 256 bytes (UTF-8, after escaping). The exporter skips and reports any object
-   whose id would be longer, and every edge that touches it.
+5. An id must be at most 256 bytes (UTF-8, after escaping) and must not end with `:`; the engine refuses
+   both. `:` is never escaped, so a last identity value that ends with `:` (a channel `events:`, a route
+   `/v1/jobs/{id}:`) gives such an id; a `:` anywhere else is kept. The exporter skips and reports any
+   object whose id would be refused, and every edge that touches it.
 
 | Kind | Identity values | Id |
 |---|---|---|
@@ -148,7 +150,9 @@ def escape(part: str) -> str:
 
 def object_id(kind: str, parts: list[str]) -> str | None:
     oid = kind + ":" + ".".join(escape(p) for p in parts)
-    return oid if len(oid.encode("utf-8")) <= 256 else None  # None: skip and report
+    if len(oid.encode("utf-8")) > 256 or oid.endswith(":"):
+        return None  # skip and report
+    return oid
 ```
 
 ## The export
@@ -177,7 +181,9 @@ Sorting compares bytes (UTF-8), which is code point order.
 - No whitespace between tokens; non-ASCII characters as raw UTF-8; lines end with `\n`; no blank lines.
 - Integers as integers; `confidence` as a number with a decimal point (`1.0`, `0.8`).
 - Every property the exporter knows, every time (`"dirty":false` rather than leaving it out), because an
-  upsert merges properties into the stored object.
+  upsert merges properties into the stored object. An object property it does not know for this run is
+  sent as `null`, which removes it: an index of a tree that is not a git checkout sends `"commit":null`, so
+  the commit of an earlier run does not stay on `code_index`.
 - `title` is free text, not identity. The export uses the source for an index, the last path segment for
   a component (the source for the root), `METHOD route` for an endpoint, and the name for a table or a
   channel.
@@ -199,9 +205,15 @@ that it is a line of the fixture:
 ### Applying it
 
 `onto ingest shop.jsonl --source lge` applies the file in chunks of 500 records. Upserts come before
-links and no link type declares a minimum, so any chunk boundary is safe. The `indexes_repository` line
-needs `repository:{source}` to exist (the repository connector of the same name creates it); without it
-the chunk that holds the line is refused.
+links and no link type declares a minimum, so any chunk boundary is safe. Each chunk is applied whole or
+not at all, and `onto ingest` stops at the first refused chunk: the chunks before it stay applied and the
+chunks after it are never sent, which leaves a partial projection. (With `--background`, a refused chunk
+counts as a failed job in the ingest stats and the later chunks are still applied.) Applying the same file
+again once the cause is fixed completes it.
+
+So `repository:{source}` must exist before the export is applied (the repository connector of the same
+name creates it): the `indexes_repository` line needs it, and without it the chunk that holds the line is
+refused and the ingest stops there.
 
 The write judge refuses, with a check name (TYPED.md section 6):
 
@@ -223,7 +235,7 @@ existing pattern check, which has no check name.
 | `CALLS`, `IMPORTS`, `INHERITS`, `IMPLEMENTS`, `REFERENCES`, `TESTED_BY`, `CONTAINS` | symbol-level edges; lifted into `component_depends_on` and the other observed link types instead |
 | placeholder `ApiEndpoint`s | not a real endpoint yet |
 | edges whose method is `unresolved` | no evidence that the target exists |
-| objects whose id would be longer than 256 bytes, and their edges | skipped and reported by the exporter |
+| objects whose id would be longer than 256 bytes or end with `:`, and their edges | skipped and reported by the exporter |
 | `runs_as` | lge cannot see what runs where |
 
 ## Pruning
