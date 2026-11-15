@@ -70,14 +70,14 @@ fn the_route_table_maps_schema_service_render_onto_schema_render() {
 async fn schema_render_over_grpc_and_the_http_call_route() {
     let srv = start().await;
     let mut schema = pb::schema_service_client::SchemaServiceClient::new(channel(srv.addr).await);
-    let focused = pb::SchemaRenderRequest { format: "compact".into(), kinds: vec!["issue".into()], max_bytes: 0 };
+    let focused = pb::SchemaRenderRequest { format: "compact".into(), kinds: vec!["issue".into()], max_bytes: None };
     let r = schema.render(focused).await.unwrap().into_inner();
     assert!(r.text.starts_with("// onto render: compact kinds=issue\n"), "{}", r.text);
     assert!(r.kinds.contains(&"issue".to_string()), "{:?}", r.kinds);
     assert!(!r.link_types.is_empty());
-    assert!(!r.truncated && r.omitted.is_empty(), "max_bytes 0 is the default bound, which it fits");
+    assert!(!r.truncated && r.omitted.is_empty(), "no max_bytes is the default bound, which it fits");
 
-    let cut = schema.render(pb::SchemaRenderRequest { max_bytes: 200, ..Default::default() }).await.unwrap();
+    let cut = schema.render(pb::SchemaRenderRequest { max_bytes: Some(200), ..Default::default() }).await.unwrap();
     let cut = cut.into_inner();
     assert!(cut.text.len() <= 200, "{}", cut.text);
     assert!(cut.truncated && !cut.omitted.is_empty(), "{:?}", cut.omitted);
@@ -85,6 +85,12 @@ async fn schema_render_over_grpc_and_the_http_call_route() {
     let unknown = pb::SchemaRenderRequest { kinds: vec!["nope".into()], ..Default::default() };
     let err = schema.render(unknown).await.unwrap_err();
     assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err:?}");
+
+    // The bound has presence: an explicit 0 is refused, as on every surface.
+    let zero = pb::SchemaRenderRequest { max_bytes: Some(0), ..Default::default() };
+    let err = schema.render(zero).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err:?}");
+    assert!(err.message().contains("max_bytes must be between 1 and 1048576"), "{err:?}");
 
     // HTTP serves the same action through the generic call route.
     let http = reqwest::Client::new();

@@ -33,6 +33,10 @@ unique = [["tracker", "number"]]
 closed = true
 instruction = "Create one per reported problem. Link the person who handles it in the same write."
 
+[object_types.ticket.properties.tracker]
+type = "string"
+required = true
+
 [object_types.ticket.properties.number]
 type = "int"
 required = true
@@ -214,7 +218,7 @@ provider prompt caches warm.
 |---|---|
 | `format` | `full` (default) prints every field the language covers. `compact` drops labels, colours, icons, weights and property descriptions, and keeps types, constraints, states, cardinality, descriptions of types and links, and instructions |
 | `kinds` | focus on these object types or interfaces: they, their ancestors and interfaces, and the link types that touch them. Kinds at the far end of those links are listed in a `// also referenced:` comment, not declared |
-| `max_bytes` | stop at a declaration boundary within this many bytes. `truncated` and `omitted` say what was left out. Default 32,768 (at most 1,048,576) on the action and MCP surfaces; no limit in the library and the CLI |
+| `max_bytes` | stop at a declaration boundary within this many bytes. `truncated` and `omitted` say what was left out. Default 32,768 (at most 1,048,576) on the action, gRPC, HTTP and MCP surfaces, where 0 is refused; no limit in the library and the CLI |
 
 The result is `{text, kinds, link_types, truncated, omitted}`. A `compact` or
 `kinds` rendering starts with a marker line, such as

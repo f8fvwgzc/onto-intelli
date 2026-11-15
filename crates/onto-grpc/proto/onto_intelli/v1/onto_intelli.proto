@@ -642,7 +642,7 @@ message SchemaHistoryRequest {
 message SchemaRenderRequest {
   string format = 1;              // full (default: every field) | compact (for agents)
   repeated string kinds = 2;      // object types or interfaces to focus on; empty = all
-  uint32 max_bytes = 3;           // stop at a declaration boundary; 0 = 32768; at most 1048576
+  optional uint32 max_bytes = 3;  // stop at a declaration boundary; unset = 32768; 1..=1048576 (0 is refused)
 }
 
 message SchemaRendering {

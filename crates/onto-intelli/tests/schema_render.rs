@@ -2,13 +2,16 @@
 //! sections 8.4 and 9): the active schema's typed core in the schema
 //! language, a read for every reader, bounded to 32 KiB unless the call asks
 //! for another bound, and over MCP the rendering itself as the text content.
+//! Also: the schema examples in the user guide (docs/TYPED.md) compile.
 
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
 
 use onto_intelli::actions::{ACTIONS, RENDER_DEFAULT_MAX_BYTES, RENDER_MAX_BYTES};
+use onto_intelli::core::Schema;
 use onto_intelli::core::dsl::{self, Format, RenderOptions};
 use onto_intelli::mcp::McpServer;
 use onto_intelli::{Config, Error, Intelli, Principal, Role, seed};
@@ -167,4 +170,75 @@ async fn render_schema_returns_the_rendering_as_text_and_only_its_outline_as_str
     let bad = mcp_call(&mcp, "render_schema", json!({ "kinds": ["nope"] })).await;
     assert_eq!(bad["result"]["isError"], true, "{bad}");
     assert!(bad["result"]["content"][0]["text"].as_str().unwrap().contains("unknown kind nope"), "{bad}");
+}
+
+#[tokio::test]
+async fn schema_render_reads_null_as_an_option_left_out() {
+    let i = demo().await;
+    let given = json!({ "format": null, "kinds": null, "max_bytes": null });
+    let r = i.call(&agent(), "schema.render", given.clone()).await.unwrap();
+    assert_eq!(r, i.call(&agent(), "schema.render", json!({})).await.unwrap());
+    assert_eq!(r, library(&i, RenderOptions { max_bytes: Some(RENDER_DEFAULT_MAX_BYTES), ..RenderOptions::default() }));
+
+    let mcp = McpServer::new(i.clone(), agent(), false).with_profile("reasoning").unwrap();
+    let over_mcp = mcp_call(&mcp, "render_schema", given).await;
+    assert_eq!(over_mcp["result"]["isError"], false, "{over_mcp}");
+    assert_eq!(over_mcp["result"]["content"][0]["text"], r["text"]);
+}
+
+#[tokio::test]
+async fn the_render_schema_tool_declares_the_bounds_the_action_takes() {
+    let i = demo().await;
+    let mcp = McpServer::new(i, agent(), false).with_profile("authoring").unwrap();
+    let list = mcp.handle(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })).await.unwrap();
+    let tools = list["result"]["tools"].as_array().unwrap();
+    let tool = tools.iter().find(|t| t["name"] == "render_schema").expect("render_schema is listed");
+    let props = &tool["inputSchema"]["properties"];
+    assert_eq!(props["format"]["enum"], json!(["full", "compact"]));
+    assert_eq!(props["max_bytes"]["type"], "integer");
+    assert_eq!(props["max_bytes"]["minimum"], 1, "{props}");
+    assert_eq!(props["max_bytes"]["maximum"], RENDER_MAX_BYTES, "{props}");
+    assert_eq!(tool["inputSchema"]["required"], json!([]), "every argument is optional");
+}
+
+/// The fenced blocks in docs/TYPED.md (the user guide) whose fence names
+/// `lang`, in order.
+fn guide_blocks(lang: &str) -> Vec<String> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/TYPED.md");
+    let guide = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let fence = format!("```{lang}");
+    let (mut blocks, mut block, mut open) = (Vec::new(), String::new(), false);
+    for line in guide.lines() {
+        if !open {
+            open = line == fence;
+        } else if line == "```" {
+            blocks.push(std::mem::take(&mut block));
+            open = false;
+        } else {
+            block.push_str(line);
+            block.push('\n');
+        }
+    }
+    blocks
+}
+
+#[test]
+fn the_user_guide_schema_examples_compile_on_builtin_enterprise() {
+    // TOML schema layers (the `[ontology]` block is a config, not a layer).
+    let layers: Vec<String> = guide_blocks("toml").into_iter().filter(|b| !b.starts_with("[ontology]")).collect();
+    assert!(!layers.is_empty(), "the guide has a TOML example");
+    for layer in &layers {
+        let mut s = Schema::enterprise();
+        s.extend_toml(layer).unwrap_or_else(|e| panic!("the TOML example does not compile: {e}\n{layer}"));
+        assert!(s.object_types.contains_key("ticket"), "{layer}");
+    }
+
+    // `.onto` layers: the text blocks that open with a schema-language comment.
+    let onto: Vec<String> = guide_blocks("text").into_iter().filter(|b| b.starts_with("//")).collect();
+    assert!(!onto.is_empty(), "the guide has a .onto example");
+    for layer in &onto {
+        let mut s = Schema::enterprise();
+        s.extend_dsl(layer).unwrap_or_else(|e| panic!("the .onto example does not compile: {e}\n{layer}"));
+        assert!(s.object_types.contains_key("ticket") && s.link_types.contains_key("handled_by"), "{layer}");
+    }
 }

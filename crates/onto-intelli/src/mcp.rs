@@ -349,7 +349,12 @@ fn tools() -> Vec<(&'static str, &'static str, &'static str, Value, bool)> {
                 json!({
                     "format": { "type": "string", "enum": ["full", "compact"], "description": "compact (for prompts) drops labels, colours, icons, weights and property descriptions; full (default) prints every field the language covers" },
                     "kinds": arr("Object types or interfaces to focus on (all when omitted)"),
-                    "max_bytes": { "type": "integer", "description": "Stop at a declaration boundary within this many bytes (default 32768, at most 1048576)" }
+                    "max_bytes": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": crate::actions::RENDER_MAX_BYTES,
+                        "description": "Stop at a declaration boundary within this many bytes (default 32768, at most 1048576)"
+                    }
                 }),
                 &[],
             ),

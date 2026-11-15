@@ -1835,18 +1835,21 @@ struct VersionOptIn {
 }
 
 /// The byte bound of a `schema.render` call that gives none: 32 KiB on the
-/// action and MCP surfaces (docs/design/TYPED.md section 8.4).
+/// action surface (and so on gRPC and HTTP) and on MCP
+/// (docs/design/TYPED.md section 8.4).
 pub const RENDER_DEFAULT_MAX_BYTES: usize = 32 * 1024;
 
 /// The largest `max_bytes` a `schema.render` call may ask for: the schema
 /// language's input limit, past which a rendering could not be read back.
 pub const RENDER_MAX_BYTES: usize = onto_core::dsl::MAX_INPUT_BYTES;
 
-/// `schema.render` input.
+/// `schema.render` input. Every field is optional, and an explicit `null`
+/// means the same as leaving the field out (clients and agents often send
+/// `null` for an argument they do not give).
 #[derive(Deserialize, Default)]
 struct RenderIn {
     #[serde(default)]
-    format: onto_core::dsl::Format,
+    format: Option<onto_core::dsl::Format>,
     #[serde(default, deserialize_with = "one_or_many")]
     kinds: Vec<String>,
     #[serde(default)]
@@ -1854,8 +1857,9 @@ struct RenderIn {
 }
 
 impl RenderIn {
-    /// The render options: [`RENDER_DEFAULT_MAX_BYTES`] when no bound is
-    /// given, and a given bound between 1 and [`RENDER_MAX_BYTES`].
+    /// The render options: `full` when no format is given,
+    /// [`RENDER_DEFAULT_MAX_BYTES`] when no bound is given, and a given bound
+    /// between 1 and [`RENDER_MAX_BYTES`].
     fn options(self) -> Result<onto_core::dsl::RenderOptions> {
         let max_bytes = self.max_bytes.unwrap_or(RENDER_DEFAULT_MAX_BYTES);
         if !(1..=RENDER_MAX_BYTES).contains(&max_bytes) {
@@ -1863,7 +1867,11 @@ impl RenderIn {
                 "schema.render: max_bytes must be between 1 and {RENDER_MAX_BYTES}, not {max_bytes}"
             )));
         }
-        Ok(onto_core::dsl::RenderOptions { format: self.format, kinds: self.kinds, max_bytes: Some(max_bytes) })
+        Ok(onto_core::dsl::RenderOptions {
+            format: self.format.unwrap_or_default(),
+            kinds: self.kinds,
+            max_bytes: Some(max_bytes),
+        })
     }
 }
 
