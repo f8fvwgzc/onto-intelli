@@ -1807,6 +1807,9 @@ fn convert(def: &PropertyDef, v: &Value) -> Option<Value> {
             Value::Number(n) => n.as_i64().map(Value::from),
             _ => s.map(Value::String),
         },
+        // As connector coercion does: a date or date-time string, or epoch
+        // milliseconds, becomes its UTC calendar day.
+        PropType::Date => crate::time::date_of(v).map(Value::String),
         PropType::List => match v {
             Value::Array(_) => Some(v.clone()),
             Value::Null => None,
@@ -3379,7 +3382,12 @@ impl Ontology {
             };
             let mut kv = version_kv(&sv)?;
             kv.push(config_kv(&config)?);
-            Ok((Vec::new(), Extra { kv, schema: Some((active.schema.clone(), 1)), ..Default::default() }, ()))
+            let min_writer = config.min_writer().max(active.schema.min_writer());
+            Ok((
+                Vec::new(),
+                Extra { kv, schema: Some((active.schema.clone(), 1)), min_writer, ..Default::default() },
+                (),
+            ))
         })?;
         let hash = fingerprint(&config);
         let baseline = store.kv_get(NS_SCHEMA, "config")?;
@@ -3401,7 +3409,10 @@ impl Ontology {
                 };
                 if changes.is_empty() {
                     let kv = vec![config_kv(&config)?];
-                    self.transact(&ctx, |_, _| Ok((Vec::new(), Extra { kv: kv.clone(), ..Default::default() }, ())))?;
+                    let min_writer = config.min_writer();
+                    self.transact(&ctx, |_, _| {
+                        Ok((Vec::new(), Extra { kv: kv.clone(), min_writer, ..Default::default() }, ()))
+                    })?;
                     return Ok(());
                 }
                 let set = SchemaChangeSet {
@@ -3429,7 +3440,7 @@ impl Ontology {
             if fingerprint(&active.schema) == fingerprint(&schema) && active.version > 0 {
                 // Another process recorded the same files already.
                 let kv = vec![config_kv(&schema)?];
-                return Ok((Vec::new(), Extra { kv, ..Default::default() }, ()));
+                return Ok((Vec::new(), Extra { kv, min_writer: schema.min_writer(), ..Default::default() }, ()));
             }
             let previous = o.schema_at_version(active.version)?.schema;
             let now = now_ms();
@@ -3453,9 +3464,16 @@ impl Ontology {
             let mut kv = version_kv(&sv)?;
             kv.push(config_kv(&schema)?);
             let reindex: Vec<String> = schema.object_types.keys().cloned().collect();
+            let min_writer = schema.min_writer();
             Ok((
                 Vec::new(),
-                Extra { kv, schema: Some((Arc::new(schema.clone()), version)), reindex, ..Default::default() },
+                Extra {
+                    kv,
+                    schema: Some((Arc::new(schema.clone()), version)),
+                    reindex,
+                    min_writer,
+                    ..Default::default()
+                },
                 (),
             ))
         })?;
@@ -3681,8 +3699,12 @@ impl Ontology {
             };
             let mut kv = version_kv(&sv)?;
             kv.extend(origin.kv.iter().cloned());
+            // The writer fence (D8): the new head, or a config baseline
+            // stored with it, that uses typed declarations.
+            let mut min_writer = schema.min_writer();
             if let Some(c) = &origin.config {
                 kv.push(config_kv(c)?);
+                min_writer = min_writer.max(c.min_writer());
             }
             if let Some((pid, review, revision)) = &origin.approve {
                 // Read the proposal inside the transaction: if another
@@ -3753,6 +3775,7 @@ impl Ontology {
                 schema: Some((Arc::new(schema), version)),
                 reindex: planned.reindex.clone(),
                 renames,
+                min_writer,
                 ..Default::default()
             };
             Ok((planned.mutations, extra, (SchemaVersionInfo::from(&sv), planned.plan)))

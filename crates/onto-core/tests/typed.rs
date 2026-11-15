@@ -1,0 +1,414 @@
+//! The typed ontology, stage 1 (docs/design/TYPED.md): what the new
+//! declarations leave alone (built-in packages, documents stored before
+//! them), the `date` type where the code coerces and compares by type, and
+//! the writer fence (D8) on the in-memory store and on PostgreSQL (`pg`,
+//! when a test database is set; see `common`).
+
+mod common;
+
+use std::sync::Arc;
+
+use serde_json::{Map, Value, json};
+
+use onto_core::explorer::{ExploreSpec, Filter, FilterOp};
+use onto_core::live_schema::{SchemaMode, diff, fingerprint};
+use onto_core::schema::{PACKAGES, PropertyDef, TYPED_WRITER};
+use onto_core::store::{MemoryStore, Store, WRITER_VERSION};
+use onto_core::{
+    ActionContext, Entity, EntityInput, Error, Mutation, Ontology, OntologyOptions, Principal, Schema, SchemaChangeSet,
+};
+
+fn admin() -> Principal {
+    Principal::admin("ada")
+}
+
+fn ctx() -> ActionContext {
+    ActionContext::new(admin(), "default")
+}
+
+fn set(v: Value) -> SchemaChangeSet {
+    serde_json::from_value(v).expect("change set")
+}
+
+/// A change set that adds `account`, with an enforced unique tuple.
+fn unique_email() -> SchemaChangeSet {
+    set(json!({ "message": "one account per email", "changes": [
+        { "op": "put_object_type", "name": "account", "def": {
+            "properties": { "email": { "type": "string" } }, "unique": [["email"]] } } ] }))
+}
+
+/// A change set that adds a plain property, using no typed declaration.
+fn plain_change() -> SchemaChangeSet {
+    set(json!({ "changes": [
+        { "op": "put_property", "object_type": "service", "name": "runbook_url", "def": { "type": "string" } } ] }))
+}
+
+/// Every built-in package, layered on what it needs: alone when it loads
+/// alone, else on enterprise, else on enterprise and data-catalog.
+fn builtin_schemas() -> Vec<(&'static str, Schema)> {
+    PACKAGES
+        .iter()
+        .map(|(name, text)| {
+            let schema = Schema::from_toml(text)
+                .or_else(|_| {
+                    let mut s = Schema::enterprise();
+                    s.extend_toml(text).map(|()| s)
+                })
+                .or_else(|_| {
+                    let mut s = Schema::enterprise();
+                    s.extend_toml(onto_core::schema::DATA_CATALOG_SCHEMA)?;
+                    s.extend_toml(text).map(|()| s)
+                })
+                .unwrap_or_else(|e| panic!("package {name} does not load: {e}"));
+            (*name, schema)
+        })
+        .collect()
+}
+
+/// Paths of the typed ontology's keys anywhere in a schema document.
+fn typed_keys(doc: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let defs = |section: &str| doc[section].as_object().into_iter().flatten();
+    let props = |owner: &str, def: &Value, out: &mut Vec<String>| {
+        for (p, d) in def["properties"].as_object().into_iter().flatten() {
+            for key in ["min", "max", "items"] {
+                if d.get(key).is_some() {
+                    out.push(format!("{owner}.{p}.{key}"));
+                }
+            }
+            if d["type"] == "date" {
+                out.push(format!("{owner}.{p}: date"));
+            }
+        }
+    };
+    for (name, t) in defs("object_types") {
+        for key in ["unique", "closed", "instruction"] {
+            if t.get(key).is_some() {
+                out.push(format!("object_types.{name}.{key}"));
+            }
+        }
+        props(&format!("object_types.{name}"), t, &mut out);
+    }
+    for (name, i) in defs("interfaces") {
+        props(&format!("interfaces.{name}"), i, &mut out);
+    }
+    for (name, l) in defs("link_types") {
+        for key in ["properties", "closed", "card", "inverse_card", "instruction"] {
+            if l.get(key).is_some() {
+                out.push(format!("link_types.{name}.{key}"));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn builtin_packages_serialize_without_any_typed_key() {
+    for (name, schema) in builtin_schemas() {
+        let doc = serde_json::to_value(&schema).unwrap();
+        assert_eq!(typed_keys(&doc), Vec::<String>::new(), "package {name}");
+        assert!(!schema.uses_typed_features(), "package {name}");
+        // So its stored documents and fingerprint stay byte for byte.
+        let back = Schema::from_json(doc.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&back).unwrap(), doc, "package {name}");
+        assert_eq!(fingerprint(&back), fingerprint(&schema), "package {name}");
+    }
+}
+
+/// A schema document as main stored it, before the typed ontology: an
+/// object type with a backing, constraints and an enum without values (a
+/// lint finding, D7), an interface, a link type with a join table.
+const STORED_ON_MAIN: &str = r##"{
+  "name": "shop", "version": 3,
+  "object_types": {
+    "customer": { "name": "customer", "label": "Customer", "category": "actor",
+      "properties": { "email": { "type": "string", "required": true, "pattern": "^[^@]+@[^@]+$" },
+                      "level": { "type": "enum" } },
+      "constraints": { "unique": ["email"] } },
+    "order": { "name": "order", "category": "thing", "implements": ["priced"], "states": ["placed", "paid"],
+      "properties": { "placed_at": { "type": "timestamp" }, "tags": { "type": "list" } },
+      "backing": { "source": "wh", "table": "sales.orders", "key": ["id"], "sync": true,
+                   "links": { "placed_by": "customer_id" } } },
+    "tag": { "name": "tag", "category": "thing" }
+  },
+  "link_types": {
+    "placed_by": { "name": "placed_by", "from": ["order"], "to": ["customer"], "inverse": "orders",
+                   "cardinality": "one", "weight": 0.5 },
+    "tagged": { "name": "tagged", "from": ["order"], "to": ["tag"], "cardinality": "many", "weight": 1.0,
+                "backing": { "source": "wh", "table": "sales.order_tags", "from": "order_id", "to": "tag_id" } }
+  },
+  "rules": [],
+  "analysis": { "root_cause": [], "impact": [], "scope": [], "containment": [], "estimate_property": "estimate" },
+  "interfaces": { "priced": { "name": "priced", "properties": { "amount": { "type": "float" } } } },
+  "glossary": { "kinds": {}, "relations": {}, "dimensions": {} },
+  "metrics": {},
+  "action_types": {}
+}"##;
+
+#[test]
+fn a_document_stored_before_typed_declarations_round_trips_unchanged() {
+    let doc: Value = serde_json::from_str(STORED_ON_MAIN).unwrap();
+    let schema = Schema::from_json(doc.clone()).expect("a stored version still opens");
+    assert!(!schema.uses_typed_features());
+    assert_eq!(serde_json::to_value(&schema).unwrap(), doc);
+    let reparsed: Schema = serde_json::from_value(doc.clone()).unwrap();
+    assert_eq!(fingerprint(&reparsed), fingerprint(&schema));
+}
+
+#[test]
+fn link_property_changes_are_listed_by_name() {
+    let base = Schema::from_toml("[object_types.a]\n[link_types.r]\nfrom = ['a']\nto = ['a']\n").unwrap();
+    let mut next = base.clone();
+    next.extend_toml("[link_types.r]\nfrom = ['a']\nto = ['a']\nproperties.since = { type = 'date' }\ncard = '0..1'\n")
+        .unwrap();
+    let d = diff(&base, &next);
+    let fields: Vec<&str> = d
+        .entries
+        .iter()
+        .filter(|e| e.section == "link_types")
+        .flat_map(|e| e.fields.iter().map(String::as_str))
+        .collect();
+    assert_eq!(fields, vec!["card", "properties.since"]);
+}
+
+#[test]
+fn connector_coercion_turns_dates_into_calendar_days() {
+    let def: PropertyDef = serde_json::from_value(json!({ "type": "date" })).unwrap();
+    let coerce = |v: Value| onto_core::objects::coerce(&def, &v);
+    assert_eq!(coerce(json!("2026-10-17")), Some(json!("2026-10-17")));
+    assert_eq!(coerce(json!("2026-10-17 23:30:00-02:00")), Some(json!("2026-10-18")), "the UTC day");
+    assert_eq!(coerce(json!(1_792_238_400_000_i64)), Some(json!("2026-10-17")), "epoch milliseconds");
+    assert_eq!(coerce(json!("next friday")), None);
+    assert_eq!(coerce(json!(true)), None);
+    assert_eq!(coerce(Value::Null), Some(Value::Null));
+}
+
+#[test]
+fn converting_a_property_to_date_coerces_its_values() {
+    let o = Ontology::in_memory(Schema::enterprise());
+    for (key, due) in [("a", json!("2026-10-17T09:00:00Z")), ("b", json!(1_792_238_400_000_i64)), ("c", json!("soon"))]
+    {
+        o.upsert(&ctx(), EntityInput::new("service", key, key).prop("launch", due)).unwrap();
+    }
+    let s = set(json!({ "changes": [ { "op": "put_property", "object_type": "service", "name": "launch",
+        "def": { "type": "date" }, "migrations": [ { "action": "convert" } ] } ] }));
+    let plan = o.schema_plan(&admin(), &s).unwrap();
+    assert!(plan.applicable(), "{plan:?}");
+    o.schema_apply(&ctx(), s).unwrap();
+    let launch = |id: &str| o.get(&admin(), id).unwrap().props.get("launch").cloned();
+    assert_eq!(launch("service:a"), Some(json!("2026-10-17")));
+    assert_eq!(launch("service:b"), Some(json!("2026-10-17")));
+    assert_eq!(launch("service:c"), None, "a value that is no date is cleared");
+}
+
+#[test]
+fn explorer_filters_order_dates_as_text() {
+    let mut schema = Schema::enterprise();
+    schema.extend_toml("[object_types.service]\nproperties.launch = { type = 'date' }\n").unwrap();
+    let o = Ontology::in_memory(schema);
+    for (key, day) in [("a", "2026-01-31"), ("b", "2026-02-01"), ("c", "2026-10-17")] {
+        o.upsert(&ctx(), EntityInput::new("service", key, key).prop("launch", day)).unwrap();
+    }
+    let total = |filter: Filter| {
+        let spec = ExploreSpec { kind: "service".into(), filters: vec![filter], ..Default::default() };
+        o.explore(&admin(), &spec).unwrap().total
+    };
+    assert_eq!(total(Filter::new("launch", FilterOp::Gte, json!("2026-02-01"))), 2);
+    assert_eq!(total(Filter::new("launch", FilterOp::Lt, json!("2026-02-01"))), 1);
+    assert_eq!(total(Filter::new("launch", FilterOp::Eq, json!("2026-10-17"))), 1);
+    // Not searchable text, like a timestamp.
+    let c = o.get(&admin(), "service:c").unwrap();
+    assert!(!onto_core::engine::searchable_text(&o.schema(), &c).contains("2026"));
+}
+
+#[test]
+fn writes_refuse_values_outside_the_new_property_rules() {
+    let mut schema = Schema::enterprise();
+    schema
+        .extend_toml(
+            "[object_types.service]\nproperties.launch = { type = 'date' }\n\
+             properties.replicas = { type = 'int', min = 1, max = 9 }\n\
+             properties.zones = { type = 'list', items = 'string', max_length = 4 }\n",
+        )
+        .unwrap();
+    let o = Ontology::in_memory(schema);
+    let write = |prop: &str, v: Value| o.upsert(&ctx(), EntityInput::new("service", "s", "S").prop(prop, v));
+    write("launch", json!("2026-10-17")).unwrap();
+    write("replicas", json!(9)).unwrap();
+    write("zones", json!(["eu-1"])).unwrap();
+    for (prop, bad, expected) in [
+        ("launch", json!("2026-02-30"), "date (YYYY-MM-DD)"),
+        ("launch", json!(1_792_238_400_000_i64), "date (YYYY-MM-DD)"),
+        ("replicas", json!(10), "int between 1 and 9"),
+        ("zones", json!(["eu-west-1"]), "list of string of at most 4 characters"),
+        ("zones", json!(["eu", null]), "list of string"),
+    ] {
+        let e = write(prop, bad.clone()).unwrap_err();
+        assert!(matches!(&e, Error::Invalid(m) if m.contains(expected)), "{prop} = {bad}: {e}");
+        assert_eq!(e.check(), Some("bad_value"), "{prop} = {bad}: {e}");
+    }
+    // A value of the wrong JSON type fails a rule older than the typed
+    // ontology: its refusal has no check tag.
+    for (prop, bad) in [("replicas", json!("many")), ("zones", json!("eu"))] {
+        let e = write(prop, bad.clone()).unwrap_err();
+        assert!(matches!(&e, Error::Invalid(_)) && e.check().is_none(), "{prop} = {bad}: {e}");
+    }
+    let e = write("replicas", json!("many")).unwrap_err();
+    assert_eq!(e.to_string(), r#"invalid: service.replicas must be int between 1 and 9, got "many""#);
+}
+
+// ── the writer fence (D8) ────────────────────────────────────────────────
+
+fn open_memory(schema: Schema, opts: OntologyOptions) -> (Ontology, Arc<MemoryStore>) {
+    let store = Arc::new(MemoryStore::default());
+    let o = Ontology::open(schema, store.clone(), opts).unwrap();
+    (o, store)
+}
+
+fn refused_as_older_writer(e: &Error) -> bool {
+    matches!(e, Error::Unavailable(m) if m.contains("newer onto-intelli"))
+}
+
+#[test]
+fn committing_typed_declarations_raises_the_memory_store_fence() {
+    let (o, store) = open_memory(Schema::enterprise(), OntologyOptions::default());
+    assert_eq!(store.min_writer().unwrap(), 0);
+    o.schema_apply(&ctx(), unique_email()).unwrap();
+    assert_eq!(store.min_writer().unwrap(), TYPED_WRITER);
+    // Removing the declarations later never lowers it: that is the operator's step.
+    let drop = set(json!({ "changes": [ { "op": "put_object_type", "name": "account", "def": {
+        "properties": { "email": { "type": "string" } } } } ] }));
+    o.schema_apply(&ctx(), drop).unwrap();
+    assert!(!o.schema().uses_typed_features());
+    assert_eq!(store.min_writer().unwrap(), TYPED_WRITER);
+}
+
+#[test]
+fn a_memory_store_that_needs_a_newer_writer_refuses_writes() {
+    let (o, store) = open_memory(Schema::enterprise(), OntologyOptions::default());
+    store.set_min_writer(WRITER_VERSION + 1);
+    let e = o.upsert(&ctx(), EntityInput::new("service", "s", "S")).unwrap_err();
+    assert!(refused_as_older_writer(&e), "{e:?}");
+    let e = o.schema_apply(&ctx(), plain_change()).unwrap_err();
+    assert!(refused_as_older_writer(&e), "{e:?}");
+    let row = Entity {
+        id: "service:t".into(),
+        kind: "service".into(),
+        workspace: "default".into(),
+        title: "T".into(),
+        state: None,
+        props: Map::new(),
+        aliases: Vec::new(),
+        provenance: None,
+        created_at: 1,
+        updated_at: 1,
+        revision: 1,
+    };
+    let e = store.bulk_import(&[row], &[]).unwrap_err();
+    assert!(refused_as_older_writer(&e), "{e:?}");
+    // The manual rollback step lets this build write again.
+    store.set_min_writer(WRITER_VERSION);
+    o.upsert(&ctx(), EntityInput::new("service", "s", "S")).unwrap();
+}
+
+#[test]
+fn a_schema_without_typed_declarations_never_raises_the_fence() {
+    let (o, store) = open_memory(Schema::enterprise(), OntologyOptions::default());
+    o.schema_apply(&ctx(), plain_change()).unwrap();
+    o.upsert(&ctx(), EntityInput::new("service", "s", "S")).unwrap();
+    let undo = o.schema_undo(&ctx(), o.schema_version(), Vec::new(), false).unwrap();
+    assert!(undo.applied.is_some());
+    assert_eq!(store.min_writer().unwrap(), 0);
+}
+
+#[test]
+fn the_first_version_raises_the_fence_when_the_configuration_is_typed() {
+    let mut schema = Schema::enterprise();
+    schema
+        .extend_toml("[object_types.person]\nunique = [['email']]\nproperties.email = { type = 'string' }\n")
+        .unwrap();
+    let (o, store) = open_memory(schema, OntologyOptions::default());
+    assert_eq!(o.schema_version(), 1);
+    assert_eq!(store.min_writer().unwrap(), TYPED_WRITER);
+}
+
+#[test]
+fn reverting_to_a_typed_version_raises_the_fence() {
+    let (o, store) = open_memory(Schema::enterprise(), OntologyOptions::default());
+    o.schema_apply(&ctx(), unique_email()).unwrap();
+    let typed = o.schema_version();
+    let undone = o.schema_undo(&ctx(), typed, Vec::new(), false).unwrap();
+    assert!(undone.applied.is_some() && !o.schema().uses_typed_features());
+    store.set_min_writer(1);
+    o.schema_revert(&ctx(), typed, Vec::new(), false).unwrap();
+    assert!(o.schema().uses_typed_features());
+    assert_eq!(store.min_writer().unwrap(), TYPED_WRITER);
+}
+
+#[test]
+fn config_mode_records_typed_files_behind_the_fence() {
+    let store = Arc::new(MemoryStore::default());
+    let opts = || OntologyOptions { schema_mode: SchemaMode::Config, ..Default::default() };
+    drop(Ontology::open(Schema::enterprise(), store.clone(), opts()).unwrap());
+    assert_eq!(store.min_writer().unwrap(), 0);
+    let mut files = Schema::enterprise();
+    files.extend_toml("[object_types.service]\ninstruction = 'One per deployable unit.'\n").unwrap();
+    let o = Ontology::open(files, store.clone(), opts()).unwrap();
+    assert!(o.schema().uses_typed_features(), "the files are in force");
+    assert_eq!(store.min_writer().unwrap(), TYPED_WRITER, "raised with the recorded files");
+    // Writes go on: this build is the writer the fence asks for.
+    o.apply(&ctx(), vec![Mutation::Upsert(EntityInput::new("service", "s", "S"))]).unwrap();
+}
+
+// ── PostgreSQL ───────────────────────────────────────────────────────────
+
+#[cfg(feature = "postgres")]
+mod pg {
+    use onto_core::store::postgres::tenant_schema;
+
+    use super::*;
+    use crate::common::TestTenant;
+
+    /// Run SQL on the tenant's schema (`%S%` names it), outside the store.
+    fn exec(pg: &TestTenant, body: &str) {
+        let schema = format!("\"{}\"", tenant_schema("onto_", &pg.tenant).unwrap());
+        let body = body.replace("%S%", &schema);
+        let url = pg.url.clone();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async move {
+            let pool = onto_core::sqlx::PgPool::connect(&url).await.unwrap();
+            onto_core::sqlx::raw_sql(onto_core::sqlx::AssertSqlSafe(body)).execute(&pool).await.unwrap();
+            pool.close().await;
+        });
+    }
+
+    #[test]
+    fn committing_a_unique_tuple_raises_the_tenant_fence() {
+        let Some(pg) = TestTenant::new("typed_fence") else { return };
+        let o = pg.open(Schema::enterprise(), OntologyOptions::default());
+        o.schema_apply(&ctx(), plain_change()).unwrap();
+        assert_eq!(o.store().min_writer().unwrap(), 0, "an ordinary change leaves it alone");
+        o.schema_apply(&ctx(), unique_email()).unwrap();
+        assert_eq!(o.store().min_writer().unwrap(), TYPED_WRITER);
+        // Another process of this build reads the typed head and writes on.
+        let other = pg.open(Schema::enterprise(), OntologyOptions::default());
+        assert!(other.schema().uses_typed_features());
+        other.upsert(&ctx(), EntityInput::new("account", "ada", "Ada").prop("email", "ada@x.test")).unwrap();
+    }
+
+    #[test]
+    fn a_tenant_fenced_above_this_build_refuses_writes() {
+        let Some(pg) = TestTenant::new("typed_refuse") else { return };
+        let o = pg.open(Schema::enterprise(), OntologyOptions::default());
+        o.schema_apply(&ctx(), unique_email()).unwrap();
+        exec(&pg, &format!("UPDATE %S%.head SET min_writer = {}", WRITER_VERSION + 1));
+        let e = o.upsert(&ctx(), EntityInput::new("service", "s", "S")).unwrap_err();
+        assert!(refused_as_older_writer(&e), "{e:?}");
+        let e = o.schema_apply(&ctx(), plain_change()).unwrap_err();
+        assert!(refused_as_older_writer(&e), "{e:?}");
+        // The documented manual step, after the typed declarations are gone.
+        exec(&pg, "UPDATE %S%.head SET min_writer = 1");
+        o.upsert(&ctx(), EntityInput::new("service", "s", "S")).unwrap();
+        assert_eq!(o.store().min_writer().unwrap(), 1);
+    }
+}

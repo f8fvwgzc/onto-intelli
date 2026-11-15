@@ -51,6 +51,23 @@ pub use postgres::{PgOptions, PgShared, PgStore, WakeFn, WakeScanner};
 /// [`WriteBatch`] is in the commit log anyway.
 pub const REPLICATED_KV: &[&str] = &["memory", "knowledge"];
 
+/// This build's writer version. A store whose required writer version
+/// (`head.min_writer` on PostgreSQL) is higher refuses this build's
+/// state-changing writes, so an older build cannot write past rules it does
+/// not know or store a schema without their declarations. 2: the typed
+/// ontology (docs/design/TYPED.md D8, [`crate::schema::TYPED_WRITER`]).
+pub const WRITER_VERSION: i32 = 2;
+
+// This build judges the typed ontology, so it may write behind its fence.
+const _: () = assert!(WRITER_VERSION >= crate::schema::TYPED_WRITER);
+
+/// The refusal of a store that requires writer version `required`.
+pub(crate) fn newer_writer_required(required: i32) -> Error {
+    Error::Unavailable(format!(
+        "tenant requires a newer onto-intelli (writer version {required}; this build writes as {WRITER_VERSION})"
+    ))
+}
+
 /// The namespace of the [`StoreNotice::Kv`] a shared store sends when the
 /// tenant's change capture is switched: followers re-read
 /// [`Store::changes_meta`].
@@ -177,6 +194,10 @@ pub struct WriteBatch {
     /// doc)`, due `delay_ms` after the commit by the store's clock (a run
     /// moved to `retry` and its `retry:<run>` timer commit together).
     pub timers: Vec<(String, i64, Value)>,
+    /// Raise the store's required writer version to at least this, in the
+    /// same transaction (never lowered; see [`WRITER_VERSION`]). Set when
+    /// the batch stores a schema that only this build judges completely.
+    pub min_writer: Option<i32>,
 }
 
 impl WriteBatch {
@@ -292,6 +313,11 @@ pub trait Store: Send + Sync {
     }
     /// Latest committed sequence.
     fn head(&self) -> Result<u64> {
+        Ok(0)
+    }
+    /// The writer version this store requires: state-changing writes of
+    /// builds older than it are refused ([`WriteBatch::min_writer`] raises it).
+    fn min_writer(&self) -> Result<i32> {
         Ok(0)
     }
     /// Commits after `seq`, ascending, at most `limit`. A first record later
@@ -757,6 +783,8 @@ struct MemInner {
     runs: HashMap<String, RunRow>,
     /// (automation, trigger_key) of every run in `runs`
     run_keys: HashSet<(String, String)>,
+    /// The writer version required, as `head.min_writer` on PostgreSQL.
+    min_writer: i32,
 }
 
 struct MemLease {
@@ -853,12 +881,25 @@ impl MemoryStore {
         self
     }
 
+    /// Set the required writer version outright, lowering it too: the
+    /// operator's manual rollback step (`UPDATE head SET min_writer = …` on
+    /// PostgreSQL, docs/STORAGE.md), and a way for tests to stand in for a
+    /// store a newer build wrote.
+    pub fn set_min_writer(&self, version: i32) {
+        self.inner.lock().min_writer = version;
+    }
+
     fn write_as(&self, batch: &WriteBatch, uncaptured: GapReason) -> Result<u64> {
         let mut inner = self.inner.lock();
         // Checked under the lock that serializes writes and leases: nothing
         // is written when the fence is lost.
         if let Some(f) = &batch.fence {
             inner.check_fence(f)?;
+        }
+        // As PostgreSQL's head lock: a store that requires a newer writer
+        // refuses this build's state-changing writes.
+        if (batch.changes_state() || batch.min_writer.is_some()) && inner.min_writer > WRITER_VERSION {
+            return Err(newer_writer_required(inner.min_writer));
         }
         // Before anything else is written: a duplicate key, or a run that is
         // no longer running, fails the write.
@@ -892,6 +933,9 @@ impl MemoryStore {
         }
         for (ns, key, value) in &batch.kv {
             inner.kv.entry(ns.clone()).or_default().insert(key.clone(), (value.clone(), None));
+        }
+        if let Some(v) = batch.min_writer {
+            inner.min_writer = inner.min_writer.max(v);
         }
         if batch.changes_state() {
             inner.seq += 1;
@@ -966,6 +1010,10 @@ fn head_cursor(inner: &MemInner) -> Cursor {
 impl Store for MemoryStore {
     fn load(&self) -> Result<Snapshot> {
         Ok(Snapshot::default())
+    }
+
+    fn min_writer(&self) -> Result<i32> {
+        Ok(self.inner.lock().min_writer)
     }
 
     fn write(&self, batch: &WriteBatch) -> Result<u64> {

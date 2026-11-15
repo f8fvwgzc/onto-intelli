@@ -584,7 +584,9 @@ function AddFilter({ columns, onAdd, onCancel }: { columns: ExploreResult["colum
   const [value, setValue] = useState("");
   const ty = columns.find((c) => c.name === prop)?.ty;
   const numeric = ty === "int" || ty === "float";
-  const ops: FilterOp[] = numeric || ty === "timestamp" ? ["eq", "ne", "gt", "gte", "lt", "lte", "exists", "missing"] : ["eq", "ne", "contains", "exists", "missing"];
+  // Dates (YYYY-MM-DD) order exactly as strings, so they take ranges too.
+  const ordered = numeric || ty === "timestamp" || ty === "date";
+  const ops: FilterOp[] = ordered ? ["eq", "ne", "gt", "gte", "lt", "lte", "exists", "missing"] : ["eq", "ne", "contains", "exists", "missing"];
   // The condition shown and the one sent: a condition the new property does not take falls back to "is".
   const effOp: FilterOp = ops.includes(op) ? op : "eq";
   const needsValue = effOp !== "exists" && effOp !== "missing";
@@ -625,7 +627,7 @@ function AddFilter({ columns, onAdd, onCancel }: { columns: ExploreResult["colum
           </option>
         ))}
       </Select>
-      {needsValue ? <Input aria-label="Value" value={value} onChange={(e) => setValue(e.target.value)} placeholder={ty === "timestamp" ? "2026-10-17" : "value"} className="h-7 w-32 text-xs" /> : null}
+      {needsValue ? <Input aria-label="Value" value={value} onChange={(e) => setValue(e.target.value)} placeholder={ty === "timestamp" || ty === "date" ? "2026-10-17" : "value"} className="h-7 w-32 text-xs" /> : null}
       <Button size="sm" type="submit" className="h-7">
         Add
       </Button>

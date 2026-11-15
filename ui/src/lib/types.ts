@@ -288,7 +288,7 @@ export interface Whoami {
 
 // ── ontology builder (crates/onto-core/src/modeling.rs) ──────────────────
 
-export type PropType = "string" | "text" | "int" | "float" | "bool" | "timestamp" | "enum" | "list" | "json";
+export type PropType = "string" | "text" | "int" | "float" | "bool" | "timestamp" | "date" | "enum" | "list" | "json";
 
 export interface DraftProperty {
   name: string;

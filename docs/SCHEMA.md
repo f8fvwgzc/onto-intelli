@@ -41,13 +41,13 @@ lets an admin apply a change that touches locked definitions ([Locks](#locks)).
 
 | op | fields | notes |
 |---|---|---|
-| `put_object_type` | `name`, `def`, `migrations?` | create or replace; `def` is an object type (`label`, `description`, `color`, `icon`, `category`, `extends`, `properties`, `states`, `terminal_states`, `alert_states`, `implements`, `derived`, `constraints`, `backing`: the table its objects come from, see [ONTOLOGY_BUILDER.md](ONTOLOGY_BUILDER.md#backing-in-the-schema)) |
+| `put_object_type` | `name`, `def`, `migrations?` | create or replace; `def` is an object type (`label`, `description`, `color`, `icon`, `category`, `extends`, `properties`, `states`, `terminal_states`, `alert_states`, `implements`, `derived`, `constraints`, `backing`: the table its objects come from, see [ONTOLOGY_BUILDER.md](ONTOLOGY_BUILDER.md#backing-in-the-schema); `unique`, `closed`, `instruction`: see [Property types and typed declarations](#property-types-and-typed-declarations)) |
 | `delete_object_type` | `name`, `migrations?` | drops the glossary words that named it (unless another type or interface keeps the name) |
 | `rename_object_type` | `from`, `to` | rewrites references; entity ids move from `from:key` to `to:key` and the old ids redirect |
-| `put_property` | `object_type`, `name`, `def`, `migrations?` | `def`: `type` (string, text, int, float, bool, timestamp, enum, list, json), `required`, `values`, `searchable`, `description` |
+| `put_property` | `object_type`, `name`, `def`, `migrations?` | `def`: `type` (string, text, int, float, bool, timestamp, date, enum, list, json), `required`, `values`, `searchable`, `description`, `pattern`, `max_length`, `min`, `max`, `items` |
 | `delete_property` | `object_type`, `name`, `migrations?` | |
 | `rename_property` | `object_type`, `from`, `to` | moves the values |
-| `put_link_type` | `name`, `def`, `migrations?` | `from`/`to` kinds or interfaces (empty means any), `inverse`, `cardinality` (`many`/`one`), `dependency`, `symmetric`, `transitive`, `provenance`, `weight`, `label`, `backing` (a join table) |
+| `put_link_type` | `name`, `def`, `migrations?` | `from`/`to` kinds or interfaces (empty means any), `inverse`, `cardinality` (`many`/`one`), `dependency`, `symmetric`, `transitive`, `provenance`, `weight`, `label`, `backing` (a join table), `properties`, `closed`, `card`, `inverse_card`, `instruction` |
 | `delete_link_type` | `name`, `migrations?` | drops the glossary words that named it or its inverse (unless another link type keeps the name) |
 | `rename_link_type` | `from`, `to` | moves links; rewrites rules, interfaces, glossary, constraints, metrics, actions |
 | `put_interface` / `delete_interface` | `name`, `def` | |
@@ -67,6 +67,33 @@ types backed by tables, link types from foreign keys and join tables,
 action types), and `onto model apply` applies it or files it as a proposal
 through the same steps as any other change set
 ([ONTOLOGY_BUILDER.md](ONTOLOGY_BUILDER.md)).
+
+## Property types and typed declarations
+
+Properties have a `type`: `string`, `text`, `int`, `float`, `bool`,
+`timestamp` (an integer or any string), `date`, `enum` (one of `values`),
+`list` or `json`. Strings may also have a `pattern` and a `max_length`.
+These declarations come from the typed ontology (docs/design/TYPED.md,
+phase 1). Each is checked when the schema compiles, and a schema that uses
+any of them raises the store's writer version ([STORAGE.md](STORAGE.md#upgrades-and-rollbacks)):
+
+| On | Field | Meaning |
+|---|---|---|
+| property | `type = "date"` | a string of exactly the form `YYYY-MM-DD` that names a real calendar day. Connector rows and a `convert` migration turn a date or date-time string, or epoch milliseconds, into its UTC day |
+| property | `items` | the element type of a `list`: `string`, `text`, `int`, `float`, `bool`, `timestamp`, `date` or `enum` (with `values`). `values`, `pattern`, `max_length`, `min` and `max` then describe each element, and a `null` element is refused. Without `items` a list holds anything, as before |
+| property | `min`, `max` | inclusive, finite bounds on an `int`, a `float`, or each element of a list of int or float. `1` and `1.0` are the same bound. Integers are compared exactly, never rounded |
+| object type | `unique = [["email"], ["tracker", "number"]]` | property tuples that no two objects of the type or its subtypes may share in a workspace. Members are properties of the type (own, inherited or from an interface) of type string, text, int, bool, enum, date or timestamp. Not allowed on a type synced from a table, or on one with a synced subtype. Distinct from `constraints.unique`, which the quality report only measures |
+| object type | `closed = true` | refuse properties that neither the type, its ancestors nor its interfaces declare |
+| object type, link type | `instruction` | guidance for agents (when to create one or assert the relation, and when not to), at most 1,000 characters |
+| link type | `properties` | typed properties of the link itself (`since`, `role`, ...), declared like object type properties |
+| link type | `closed = true` | refuse link properties the link type does not declare |
+| link type | `card`, `inverse_card` | how many links of the type one source (`card`) or one target (`inverse_card`) may have, written `"0..1"`, `"1.."`, `"2..5"` or `"1"` (exactly one). A minimum above 0 needs `from` (or `to`) and is refused on link types a backing writes; with `cardinality = "one"` the maximum is absent or 1; a symmetric link type takes `card` only |
+
+Writes are judged against `date`, `items`, `min` and `max` today. Such a
+refusal ends in `[check: bad_value]`, which `Error::check()` reads back; a
+value of the wrong JSON type keeps the refusal text it always had. The
+other declarations are checked when the schema compiles; judging writes
+against them is the next step of phase 1 (TYPED.md section 6).
 
 ## Impact and breaking changes
 

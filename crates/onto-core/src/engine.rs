@@ -232,6 +232,10 @@ pub(crate) struct Extra {
     pub runs: Vec<crate::runs::RunRow>,
     /// Timers set in the same commit ([`WriteBatch::timers`]).
     pub timers: Vec<(String, i64, Value)>,
+    /// Raise the store's required writer version in the same commit
+    /// ([`WriteBatch::min_writer`]): set wherever a schema document that
+    /// [uses typed features](Schema::uses_typed_features) is stored.
+    pub min_writer: Option<i32>,
 }
 
 impl Extra {
@@ -243,6 +247,7 @@ impl Extra {
             && self.outbox.is_empty()
             && self.runs.is_empty()
             && self.timers.is_empty()
+            && self.min_writer.is_none()
     }
 }
 
@@ -1506,6 +1511,10 @@ impl Ontology {
             staged.batch.wake = Some(staged.batch.wake.map_or(first, |w| w.min(first)));
         }
         staged.batch.timers = extra.timers;
+        // The schema activated by this commit fences older writers too, even
+        // if the caller did not say so (D8).
+        let activated = extra.schema.as_ref().and_then(|(s, _)| s.min_writer());
+        staged.batch.min_writer = extra.min_writer.max(activated);
         let seq = self.inner.store.write(&staged.batch)?;
         if staged.batch.changes_state() {
             self.inner.seq.store(seq, Ordering::SeqCst);

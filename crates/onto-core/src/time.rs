@@ -30,6 +30,22 @@ pub fn fmt_date(ms: i64) -> String {
     fmt_ts(ms)[..10].to_string()
 }
 
+/// Is `s` exactly `YYYY-MM-DD` naming a real calendar day (`2024-02-29`
+/// yes, `2026-02-30` and `2026-1-5` no)?
+pub fn is_date(s: &str) -> bool {
+    s.len() == 10 && parse_ts(s).is_some()
+}
+
+/// The UTC calendar day (`YYYY-MM-DD`) of a date or date-time string (any
+/// form [`parse_ts`] reads) or of epoch milliseconds; `None` for anything else.
+pub fn date_of(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::Number(n) => n.as_i64().map(fmt_date),
+        serde_json::Value::String(s) => parse_ts(s).map(fmt_date),
+        _ => None,
+    }
+}
+
 /// Milliseconds since the epoch of an ISO 8601 / RFC 3339 date or date-time
 /// as databases print them: `2026-10-17`, `2026-10-17T12:00:00Z`,
 /// `2026-10-17 12:00:00.250+02:00`, `2026-10-17T12:00` (no offset: UTC).
@@ -162,6 +178,21 @@ mod tests {
         for ms in [0, 951_782_400_000, 1_792_238_400_000, -86_400_000] {
             assert_eq!(parse_ts(&fmt_ts(ms)), Some(ms));
         }
+    }
+
+    #[test]
+    fn dates_are_exact_calendar_days() {
+        for good in ["2026-10-17", "2024-02-29", "2000-02-29", "0001-01-01"] {
+            assert!(is_date(good), "{good}");
+        }
+        for bad in ["2026-02-30", "2023-02-29", "2026-1-05", "2026-10-17T00:00:00Z", " 2026-10-17", "2026-10-1 ", ""] {
+            assert!(!is_date(bad), "{bad:?}");
+        }
+        assert_eq!(date_of(&serde_json::json!("2026-10-17T23:30:00-02:00")).as_deref(), Some("2026-10-18"));
+        assert_eq!(date_of(&serde_json::json!(1_792_238_400_000_i64)).as_deref(), Some("2026-10-17"));
+        assert_eq!(date_of(&serde_json::json!("2026-10-17")).as_deref(), Some("2026-10-17"));
+        assert_eq!(date_of(&serde_json::json!("next friday")), None);
+        assert_eq!(date_of(&serde_json::json!(true)), None);
     }
 
     #[test]

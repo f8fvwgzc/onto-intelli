@@ -69,6 +69,23 @@ impl Error {
     pub fn not_found(msg: impl fmt::Display) -> Self {
         Error::NotFound(msg.to_string())
     }
+
+    /// A refusal by a typed-ontology write rule: [`Error::Invalid`] whose
+    /// message ends in ` [check: <check>]`, so clients can tell which rule
+    /// refused without parsing the prose (docs/design/TYPED.md section 6).
+    pub fn violation(check: &str, msg: impl fmt::Display) -> Self {
+        Error::Invalid(format!("{msg} [check: {check}]"))
+    }
+
+    /// The check name of a [`violation`](Self::violation): the `name` of a
+    /// trailing ` [check: name]`, read only at the very end of the message.
+    pub fn check(&self) -> Option<&str> {
+        let Error::Invalid(m) = self else { return None };
+        let (_, tail) = m.rsplit_once(" [check: ")?;
+        let name = tail.strip_suffix(']')?;
+        let valid = !name.is_empty() && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+        valid.then_some(name)
+    }
 }
 
 impl From<serde_json::Error> for Error {
@@ -100,5 +117,24 @@ mod tests {
         assert_eq!(e.retry_after_secs(), Some(3));
         assert_eq!(Error::Limited("quota".into()).retry_after_secs(), Some(60));
         assert_eq!(Error::invalid("x").retry_after_secs(), None);
+    }
+
+    #[test]
+    fn violations_carry_their_check_name_at_the_end() {
+        let e = Error::violation("bad_value", "person.age must be int between 0 and 150, got 200");
+        assert_eq!(e.to_string(), "invalid: person.age must be int between 0 and 150, got 200 [check: bad_value]");
+        assert_eq!(e.check(), Some("bad_value"));
+        assert_eq!(e.code(), "invalid_argument");
+        // Only a well-formed tag at the very end counts.
+        assert_eq!(Error::invalid("person.age is required").check(), None);
+        assert_eq!(Error::invalid("[check: bad_value] later text").check(), None);
+        assert_eq!(Error::invalid("x [check: bad_value] y").check(), None);
+        assert_eq!(Error::invalid("x [check: Bad Value]").check(), None);
+        assert_eq!(Error::invalid("x [check: ]").check(), None);
+        assert_eq!(Error::Conflict("x [check: bad_value]".into()).check(), None);
+        // A wrapper that prefixes keeps the tag readable.
+        let wrapped =
+            Error::invalid(format!("migration does not validate: {}", e.to_string().trim_start_matches("invalid: ")));
+        assert_eq!(wrapped.check(), Some("bad_value"));
     }
 }

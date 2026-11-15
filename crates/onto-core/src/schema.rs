@@ -67,9 +67,29 @@ pub enum PropType {
     Float,
     Bool,
     Timestamp,
+    /// A calendar day written `YYYY-MM-DD`.
+    Date,
     Enum,
     List,
     Json,
+}
+
+impl PropType {
+    /// The name the schema spells this type with (`int`, `date`, ...).
+    pub fn name(self) -> &'static str {
+        match self {
+            PropType::String => "string",
+            PropType::Text => "text",
+            PropType::Int => "int",
+            PropType::Float => "float",
+            PropType::Bool => "bool",
+            PropType::Timestamp => "timestamp",
+            PropType::Date => "date",
+            PropType::Enum => "enum",
+            PropType::List => "list",
+            PropType::Json => "json",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -90,6 +110,15 @@ pub struct PropertyDef {
     /// Strings may hold at most this many characters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_length: Option<usize>,
+    /// Smallest allowed number (inclusive): numbers, and each element of a numeric list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<f64>,
+    /// Largest allowed number (inclusive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<f64>,
+    /// Element type of a `list`. Absent: any array, as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub items: Option<PropType>,
 }
 
 /// Longest `pattern` accepted, in bytes.
@@ -128,10 +157,29 @@ pub(crate) fn pattern_regex(p: &str) -> std::result::Result<std::sync::Arc<regex
 
 impl PropertyDef {
     /// Does `value` fit this definition? `null` always fits (it means unset).
+    /// With `items`, a list's elements must each fit the element definition
+    /// (`values`, `pattern`, `max_length`, `min` and `max` describe each
+    /// element) and none may be `null`.
     pub fn accepts(&self, value: &Value) -> bool {
         if value.is_null() {
             return true;
         }
+        match self.element_type() {
+            Some(items) => {
+                value.as_array().is_some_and(|list| list.iter().all(|v| !v.is_null() && self.fits(items, v)))
+            }
+            None => self.fits(self.ty, value),
+        }
+    }
+
+    /// The element type of a typed list (`items` on a `list`), if any.
+    pub fn element_type(&self) -> Option<PropType> {
+        self.items.filter(|_| self.ty == PropType::List)
+    }
+
+    /// Does a non-null `value` fit type `ty` under this definition's
+    /// `values`, `pattern`, `max_length`, `min` and `max`?
+    fn fits(&self, ty: PropType, value: &Value) -> bool {
         if let Some(s) = value.as_str() {
             if self.max_length.is_some_and(|m| s.chars().count() > m) {
                 return false;
@@ -142,25 +190,62 @@ impl PropertyDef {
                 return false;
             }
         }
-        match self.ty {
+        if value.is_number() && !self.in_range(value) {
+            return false;
+        }
+        match ty {
             PropType::String | PropType::Text => value.is_string(),
             PropType::Enum => value.as_str().is_some_and(|v| self.values.iter().any(|x| x == v)),
             PropType::Int => value.is_i64() || value.is_u64(),
             PropType::Float => value.is_number(),
             PropType::Bool => value.is_boolean(),
             PropType::Timestamp => value.is_i64() || value.is_string(),
+            PropType::Date => value.as_str().is_some_and(crate::time::is_date),
             PropType::List => value.is_array(),
             PropType::Json => true,
         }
     }
 
-    /// What [`accepts`](Self::accepts) expects, for error messages.
+    /// Is the number `value` within `min` and `max`? An integer is compared
+    /// exactly, never rounded to `f64`: with the bound itself when it is
+    /// integral, otherwise with its ceiling (`min`) or floor (`max`).
+    fn in_range(&self, value: &Value) -> bool {
+        if self.min.is_none() && self.max.is_none() {
+            return true;
+        }
+        let int = value.as_i64().map(i128::from).or_else(|| value.as_u64().map(i128::from));
+        if let Some(i) = int {
+            // Float-to-int casts saturate, so a bound beyond i128 still orders correctly.
+            return self.min.is_none_or(|m| i >= m.ceil() as i128) && self.max.is_none_or(|m| i <= m.floor() as i128);
+        }
+        match value.as_f64() {
+            Some(f) => self.min.is_none_or(|m| f >= m) && self.max.is_none_or(|m| f <= m),
+            None => true,
+        }
+    }
+
+    /// What [`accepts`](Self::accepts) expects, for error messages: `int`,
+    /// `int between 0 and 150`, `list of string`, `date (YYYY-MM-DD)`.
     pub fn expected(&self) -> String {
-        let mut out = if self.ty == PropType::Enum {
-            format!("one of {}", self.values.join("|"))
-        } else {
-            format!("{:?}", self.ty).to_lowercase()
+        match self.element_type() {
+            Some(items) => format!("list of {}", self.describe(items)),
+            None => self.describe(self.ty),
+        }
+    }
+
+    /// `ty` with this definition's constraints, in words.
+    fn describe(&self, ty: PropType) -> String {
+        let mut out = match ty {
+            PropType::Enum => format!("one of {}", self.values.join("|")),
+            PropType::Date => "date (YYYY-MM-DD)".to_string(),
+            other => other.name().to_string(),
         };
+        match (self.min, self.max) {
+            (Some(lo), Some(hi)) => out.push_str(&format!(" between {lo} and {hi}")),
+            (Some(lo), None) => out.push_str(&format!(" of at least {lo}")),
+            (None, Some(hi)) => out.push_str(&format!(" of at most {hi}")),
+            (None, None) => {}
+        }
         if let Some(p) = &self.pattern {
             out.push_str(&format!(" matching {p}"));
         }
@@ -168,6 +253,24 @@ impl PropertyDef {
             out.push_str(&format!(" of at most {m} characters"));
         }
         out
+    }
+
+    /// Is `value`, which this definition refuses, refused by a typed-ontology
+    /// rule (a range, a list's element type, or `date`) rather than by a
+    /// rule that existed before them? Those refusals carry
+    /// `[check: bad_value]`; the others keep their text.
+    pub fn refused_by_typed_rule(&self, value: &Value) -> bool {
+        if self.ty == PropType::Date {
+            return true;
+        }
+        let before = PropertyDef { min: None, max: None, items: None, ..self.clone() };
+        before.accepts(value)
+    }
+
+    /// Does this definition use a field added by the typed ontology (`date`,
+    /// `items`, `min`, `max`)? Such a schema needs the writer fence (D8).
+    pub fn uses_typed_features(&self) -> bool {
+        self.ty == PropType::Date || self.items.is_some() || self.min.is_some() || self.max.is_some()
     }
 }
 
@@ -224,7 +327,28 @@ pub struct ObjectType {
     /// The table this type's objects come from (see [`Backing`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backing: Option<Backing>,
+    /// Property tuples no two objects of this type (or its subtypes) may
+    /// share within a workspace. Enforced, unlike `constraints.unique`,
+    /// which the quality report only measures.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unique: Vec<Vec<String>>,
+    /// Refuse properties this type (its ancestors and interfaces included)
+    /// does not declare.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub closed: bool,
+    /// Guidance for agents: when to create one, and when not to (at most
+    /// [`MAX_INSTRUCTION_CHARS`] characters).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub instruction: String,
 }
+
+/// The writer version that judges the typed ontology's declarations
+/// (docs/design/TYPED.md D8). A store holding a schema that uses them
+/// refuses writers older than this.
+pub const TYPED_WRITER: i32 = 2;
+
+/// Longest `instruction` on an object type or link type, in characters.
+pub const MAX_INSTRUCTION_CHARS: usize = 1000;
 
 /// Default for [`Backing::max_rows`].
 pub const DEFAULT_MAX_ROWS: usize = 100_000;
@@ -283,7 +407,9 @@ pub struct LinkBacking {
 
 impl ObjectType {
     /// Layer an extension onto this type: properties, interfaces, derived
-    /// properties and constraints are added; non-empty lists replace.
+    /// properties and constraints are added; non-empty lists replace (a
+    /// non-empty `unique` too); `closed` is set when the layer sets it; a
+    /// non-empty `instruction` replaces.
     pub fn merge(&mut self, other: ObjectType) {
         if !other.description.is_empty() {
             self.description = other.description;
@@ -323,6 +449,24 @@ impl ObjectType {
         if other.backing.is_some() {
             self.backing = other.backing;
         }
+        if !other.unique.is_empty() {
+            self.unique = other.unique;
+        }
+        if other.closed {
+            self.closed = true;
+        }
+        if !other.instruction.is_empty() {
+            self.instruction = other.instruction;
+        }
+    }
+
+    /// Does this type use a field added by the typed ontology (`unique`,
+    /// `closed`, `instruction`, or a typed property)?
+    pub fn uses_typed_features(&self) -> bool {
+        !self.unique.is_empty()
+            || self.closed
+            || !self.instruction.is_empty()
+            || self.properties.values().any(PropertyDef::uses_typed_features)
     }
 }
 
@@ -399,6 +543,112 @@ pub struct LinkType {
     /// The join table a many-to-many link type comes from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backing: Option<LinkBacking>,
+    /// Typed properties of the link itself (since, role, confidence, ...).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub properties: BTreeMap<String, PropertyDef>,
+    /// Refuse link properties this link type does not declare.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub closed: bool,
+    /// How many links of this type one source may have (for a symmetric
+    /// type: how many an object takes part in at either end).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card: Option<Card>,
+    /// How many links of this type may point at one target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inverse_card: Option<Card>,
+    /// Guidance for agents: when to assert this relation (at most
+    /// [`MAX_INSTRUCTION_CHARS`] characters).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub instruction: String,
+}
+
+impl LinkType {
+    /// Does this link type use a field added by the typed ontology?
+    pub fn uses_typed_features(&self) -> bool {
+        !self.properties.is_empty()
+            || self.closed
+            || self.card.is_some()
+            || self.inverse_card.is_some()
+            || !self.instruction.is_empty()
+    }
+}
+
+/// Bounds on how many links of a type one object may have: `min` and an
+/// optional `max`, both inclusive. Written as text everywhere: `"0..1"`,
+/// `"1.."` (no maximum), `"2..5"`, or `"1"` (exactly one).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Card {
+    pub min: u32,
+    pub max: Option<u32>,
+}
+
+impl Card {
+    /// The spellings [`Card`] accepts, for error messages.
+    pub const FORMS: &'static str = r#""0..1", "1..", "2..5" or "1" (exactly one)"#;
+
+    /// `"<min>"` (exactly that many), `"<min>.."` or `"<min>..<max>"`, in
+    /// decimal digits. The bounds' consistency is checked by [`Schema::compile`].
+    fn parse(s: &str) -> Option<Card> {
+        let num = |t: &str| -> Option<u32> {
+            if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            t.parse().ok()
+        };
+        let t = s.trim();
+        Some(match t.split_once("..") {
+            None => {
+                let n = num(t)?;
+                Card { min: n, max: Some(n) }
+            }
+            Some((lo, "")) => Card { min: num(lo)?, max: None },
+            Some((lo, hi)) => Card { min: num(lo)?, max: Some(num(hi)?) },
+        })
+    }
+
+    fn unreadable(s: &str) -> String {
+        format!("card {s:?} must be written like {}", Card::FORMS)
+    }
+}
+
+impl std::fmt::Display for Card {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.max {
+            Some(max) if max == self.min => write!(f, "{max}"),
+            Some(max) => write!(f, "{}..{max}", self.min),
+            None => write!(f, "{}..", self.min),
+        }
+    }
+}
+
+impl std::str::FromStr for Card {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        Card::parse(s).ok_or_else(|| Error::invalid(Card::unreadable(s)))
+    }
+}
+
+impl Serialize for Card {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for Card {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct Text;
+        impl serde::de::Visitor<'_> for Text {
+            type Value = Card;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "a card written like {}", Card::FORMS)
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<Card, E> {
+                Card::parse(v).ok_or_else(|| E::custom(Card::unreadable(v)))
+            }
+        }
+        d.deserialize_str(Text)
+    }
 }
 
 impl Default for LinkType {
@@ -417,6 +667,11 @@ impl Default for LinkType {
             provenance: false,
             weight: default_weight(),
             backing: None,
+            properties: BTreeMap::new(),
+            closed: false,
+            card: None,
+            inverse_card: None,
+            instruction: String::new(),
         }
     }
 }
@@ -799,7 +1054,124 @@ impl Schema {
         for (name, a) in &self.automations {
             a.validate(name, self).map_err(|e| Error::Config(format!("automation {name}: {e}")))?;
         }
-        self.check_backings()
+        self.check_backings()?;
+        self.check_typed()
+    }
+
+    /// The typed ontology's declarations (docs/design/TYPED.md sections 3
+    /// to 5). Every rule here applies to a field added by that work only, so
+    /// a schema that compiled before it still compiles (D7): an enum without
+    /// values, for example, stays a lint finding.
+    fn check_typed(&self) -> Result<()> {
+        for ty in self.object_types.values() {
+            for (prop, def) in &ty.properties {
+                check_typed_property(def).map_err(|e| Error::Config(format!("{}.{prop}: {e}", ty.name)))?;
+            }
+            check_instruction(&ty.instruction).map_err(|e| Error::Config(format!("type {}: {e}", ty.name)))?;
+            self.check_unique(ty)?;
+        }
+        for iface in self.interfaces.values() {
+            for (prop, def) in &iface.properties {
+                check_typed_property(def)
+                    .map_err(|e| Error::Config(format!("interface {}.{prop}: {e}", iface.name)))?;
+            }
+        }
+        for lt in self.link_types.values() {
+            self.check_link_declarations(lt).map_err(|e| Error::Config(format!("link type {}: {e}", lt.name)))?;
+        }
+        Ok(())
+    }
+
+    /// `unique` tuples of `ty`: non-empty, no repeated member, each member a
+    /// property of the type with a comparable type (in every subtype, which
+    /// the tuple also covers), and no subtype synced from a table (one
+    /// duplicate source row would fail its whole sync chunk on every crawl).
+    fn check_unique(&self, ty: &ObjectType) -> Result<()> {
+        if ty.unique.is_empty() {
+            return Ok(());
+        }
+        let what = |t: &[String]| format!("type {}: unique ({})", ty.name, t.join(", "));
+        let scope = self.concrete_kinds(&ty.name);
+        if let Some(synced) =
+            scope.iter().find(|k| self.object_types.get(*k).and_then(|t| t.backing.as_ref()).is_some_and(|b| b.sync))
+        {
+            let whose = if *synced == ty.name { "it is".to_string() } else { format!("its subtype {synced} is") };
+            return Err(Error::Config(format!(
+                "type {}: unique is not allowed because {whose} synced from a table (backing.sync)",
+                ty.name
+            )));
+        }
+        for tuple in &ty.unique {
+            if tuple.is_empty() {
+                return Err(Error::Config(format!("type {}: a unique tuple needs at least one property", ty.name)));
+            }
+            for (i, member) in tuple.iter().enumerate() {
+                if tuple[..i].contains(member) {
+                    return Err(Error::Config(format!("{}: {member} is listed twice", what(tuple))));
+                }
+                for kind in &scope {
+                    let Some(def) = self.prop_def(kind, member) else {
+                        return Err(Error::Config(format!("{}: {member} is not a property of {kind}", what(tuple))));
+                    };
+                    if !UNIQUE_MEMBER_TYPES.contains(&def.ty) {
+                        return Err(Error::Config(format!(
+                            "{}: {kind}.{member} is {}, but unique members must be one of {}",
+                            what(tuple),
+                            def.ty.name(),
+                            UNIQUE_MEMBER_TYPES.iter().map(|t| t.name()).collect::<Vec<_>>().join(", ")
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Link properties, `card`, `inverse_card` and `instruction` of `lt`.
+    fn check_link_declarations(&self, lt: &LinkType) -> std::result::Result<(), String> {
+        for (prop, def) in &lt.properties {
+            check_typed_property(def).map_err(|e| format!("properties.{prop}: {e}"))?;
+            if let Some(p) = &def.pattern {
+                pattern_regex(p).map_err(|e| format!("properties.{prop}: {e}"))?;
+            }
+        }
+        check_instruction(&lt.instruction)?;
+        if lt.symmetric && lt.inverse_card.is_some() {
+            return Err("a symmetric link type takes card only, not inverse_card".into());
+        }
+        let backed = lt.backing.is_some()
+            || self.object_types.values().any(|t| t.backing.as_ref().is_some_and(|b| b.links.contains_key(&lt.name)));
+        for (field, card, ends, end) in
+            [("card", lt.card, &lt.from, "from"), ("inverse_card", lt.inverse_card, &lt.to, "to")]
+        {
+            let Some(card) = card else { continue };
+            if let Some(max) = card.max {
+                if max < 1 {
+                    return Err(format!("{field} {card}: the maximum must be at least 1"));
+                }
+                if card.min > max {
+                    return Err(format!("{field} {card}: the minimum is above the maximum"));
+                }
+            }
+            if card.min > 0 {
+                if ends.is_empty() {
+                    return Err(format!("{field} {card}: a minimum above 0 needs a non-empty {end}"));
+                }
+                if backed {
+                    return Err(format!(
+                        "{field} {card}: a minimum above 0 is not allowed on a link type that a backing \
+                         writes (sync adds those links on a later pass)"
+                    ));
+                }
+            }
+        }
+        if lt.cardinality == Cardinality::One
+            && let Some(card) = lt.card
+            && card.max.is_some_and(|m| m > 1)
+        {
+            return Err(format!("card {card}: with cardinality = \"one\" the maximum must be absent or 1"));
+        }
+        Ok(())
     }
 
     /// Backed properties must be properties of the type, backed links must
@@ -987,6 +1359,27 @@ impl Schema {
         self.link_types.values().filter(|lt| lt.dependency).map(|lt| lt.name.clone()).collect()
     }
 
+    /// Does this schema use any declaration the typed ontology added: a
+    /// `date` property (or shape datatype), `items`, `min` or `max`; an
+    /// object type's `unique`, `closed` or `instruction`; a link type's
+    /// `properties`, `closed`, `card`, `inverse_card` or `instruction`? A
+    /// build before them would write unjudged and drop them from the stored
+    /// schema on its next commit, so storing such a schema raises the
+    /// writer fence ([`min_writer`](Self::min_writer)).
+    pub fn uses_typed_features(&self) -> bool {
+        self.object_types.values().any(ObjectType::uses_typed_features)
+            || self.interfaces.values().any(|i| i.properties.values().any(PropertyDef::uses_typed_features))
+            || self.link_types.values().any(LinkType::uses_typed_features)
+            || self.shapes.values().any(|s| s.properties.iter().any(|p| p.datatype == Some(PropType::Date)))
+    }
+
+    /// The writer version a store holding this schema must require
+    /// (`head.min_writer`): [`TYPED_WRITER`] when it
+    /// [uses typed features](Self::uses_typed_features), else `None`.
+    pub fn min_writer(&self) -> Option<i32> {
+        self.uses_typed_features().then_some(TYPED_WRITER)
+    }
+
     /// Are changes to entities of `kind` recorded in the change feed? True for
     /// every graph kind today; the hook that will leave out Records-stored
     /// types until field masks exist (docs/design/EVENTS.md, A.1).
@@ -1114,7 +1507,12 @@ impl Schema {
                 continue;
             };
             if !def.accepts(value) {
-                return Err(Error::invalid(format!("{kind}.{name} must be {}, got {value}", def.expected())));
+                let msg = format!("{kind}.{name} must be {}, got {value}", def.expected());
+                return Err(if def.refused_by_typed_rule(value) {
+                    Error::violation("bad_value", msg)
+                } else {
+                    Error::invalid(msg)
+                });
             }
         }
         if creating {
@@ -1270,6 +1668,77 @@ impl Schema {
         }
         out
     }
+}
+
+/// Property types a `unique` tuple member may have.
+const UNIQUE_MEMBER_TYPES: &[PropType] = &[
+    PropType::String,
+    PropType::Text,
+    PropType::Int,
+    PropType::Bool,
+    PropType::Enum,
+    PropType::Date,
+    PropType::Timestamp,
+];
+
+/// Element types a typed list (`items`) may have.
+const ITEM_TYPES: &[PropType] = &[
+    PropType::String,
+    PropType::Text,
+    PropType::Int,
+    PropType::Float,
+    PropType::Bool,
+    PropType::Timestamp,
+    PropType::Date,
+    PropType::Enum,
+];
+
+/// `min`, `max` and `items` of one property definition. Silent on every
+/// other field, so definitions that compiled before them still compile.
+fn check_typed_property(def: &PropertyDef) -> std::result::Result<(), String> {
+    if let Some(items) = def.items {
+        if def.ty != PropType::List {
+            return Err(format!("items is allowed on a list only, not on {}", def.ty.name()));
+        }
+        if !ITEM_TYPES.contains(&items) {
+            return Err(format!("items may not be {} (a list holds scalar elements)", items.name()));
+        }
+        if items == PropType::Enum && def.values.is_empty() {
+            return Err("items = \"enum\" needs values".into());
+        }
+    }
+    if def.min.is_none() && def.max.is_none() {
+        return Ok(());
+    }
+    let numeric = |t: PropType| matches!(t, PropType::Int | PropType::Float);
+    let fits = numeric(def.ty) || def.element_type().is_some_and(numeric);
+    if !fits {
+        let shown = match def.element_type() {
+            Some(items) => format!("list of {}", items.name()),
+            None => def.ty.name().to_string(),
+        };
+        return Err(format!("min and max are allowed on int, float and a list of int or float, not on {shown}"));
+    }
+    for (name, bound) in [("min", def.min), ("max", def.max)] {
+        if bound.is_some_and(|b| !b.is_finite()) {
+            return Err(format!("{name} must be a finite number"));
+        }
+    }
+    if let (Some(lo), Some(hi)) = (def.min, def.max)
+        && lo > hi
+    {
+        return Err(format!("min {lo} is above max {hi}"));
+    }
+    Ok(())
+}
+
+/// An `instruction` holds at most [`MAX_INSTRUCTION_CHARS`] characters.
+fn check_instruction(text: &str) -> std::result::Result<(), String> {
+    let n = text.chars().count();
+    if n > MAX_INSTRUCTION_CHARS {
+        return Err(format!("instruction has {n} characters, more than {MAX_INSTRUCTION_CHARS}"));
+    }
+    Ok(())
 }
 
 fn default_weight() -> f32 {
@@ -1563,5 +2032,275 @@ mod tests {
         assert!(bad("[shapes.x]\nproperties = [{ path = 'prop.nope' }]\n").contains("unknown property nope"));
         assert!(bad("[shapes.x]\nproperties = [{ path = 'owns', node = 'y' }]\n").contains("unknown shape y"));
         assert!(bad("[shapes.x]\nproperties = [{ path = 'title', pattern = '(' }]\n").contains("invalid pattern"));
+    }
+
+    #[test]
+    fn cards_read_and_print_as_text() {
+        for (text, min, max) in [("0..1", 0, Some(1)), ("1..", 1, None), ("2..5", 2, Some(5)), ("1", 1, Some(1))] {
+            let c: Card = text.parse().unwrap();
+            assert_eq!(c, Card { min, max }, "{text}");
+            assert_eq!(c.to_string(), text);
+            assert_eq!(serde_json::to_value(c).unwrap(), json!(text));
+            assert_eq!(serde_json::from_value::<Card>(json!(text)).unwrap(), c);
+        }
+        assert_eq!(" 3..3 ".parse::<Card>().unwrap().to_string(), "3", "an exact count prints as one number");
+        for bad in ["", "..", "..5", "a..b", "-1..2", "1...", "1..2..3", "1.5", "99999999999"] {
+            let e = bad.parse::<Card>().unwrap_err().to_string();
+            assert!(e.contains("must be written like"), "{bad}: {e}");
+        }
+        let e = serde_json::from_value::<Card>(json!(1)).unwrap_err().to_string();
+        assert!(e.contains("a card written like"), "{e}");
+        // A link type's bounds round-trip through TOML and JSON.
+        let s = Schema::from_toml(
+            "[object_types.a]\n[link_types.r]\nfrom = ['a']\nto = ['a']\ncard = '0..1'\ninverse_card = '1..'\n",
+        )
+        .unwrap();
+        assert_eq!(s.link_types["r"].card, Some(Card { min: 0, max: Some(1) }));
+        let doc = serde_json::to_value(&s).unwrap();
+        assert_eq!(
+            (doc["link_types"]["r"]["card"].clone(), doc["link_types"]["r"]["inverse_card"].clone()),
+            (json!("0..1"), json!("1.."))
+        );
+        assert_eq!(Schema::from_json(doc).unwrap().link_types["r"].inverse_card, Some(Card { min: 1, max: None }));
+    }
+
+    fn prop(toml_def: &str) -> PropertyDef {
+        toml::from_str(toml_def).unwrap()
+    }
+
+    #[test]
+    fn dates_are_exact_calendar_days() {
+        let d = prop("type = 'date'");
+        assert!(d.accepts(&json!("2024-02-29")));
+        for bad in
+            [json!("2023-02-29"), json!("2026-1-05"), json!("2026-10-17T00:00:00Z"), json!(1_792_238_400_000_i64)]
+        {
+            assert!(!d.accepts(&bad), "{bad}");
+        }
+        assert!(d.accepts(&Value::Null));
+        assert_eq!(d.expected(), "date (YYYY-MM-DD)");
+    }
+
+    #[test]
+    fn ranges_compare_integers_exactly() {
+        let age = prop("type = 'int'\nmin = 0\nmax = 150");
+        assert_eq!(age.expected(), "int between 0 and 150");
+        assert!(age.accepts(&json!(0)) && age.accepts(&json!(150)));
+        assert!(!age.accepts(&json!(-1)) && !age.accepts(&json!(151)));
+        // `1` and `1.0` are the same bound.
+        assert_eq!(prop("type = 'int'\nmin = 1.0"), prop("type = 'int'\nmin = 1"));
+        // A fractional bound compares an integer with its ceiling or floor.
+        let half = prop("type = 'int'\nmin = 0.5\nmax = 2.5");
+        assert!(
+            !half.accepts(&json!(0)) && half.accepts(&json!(1)) && half.accepts(&json!(2)) && !half.accepts(&json!(3))
+        );
+        // Large integers are never rounded to f64: 2^53 + 1 is above a bound of 2^53.
+        let big = prop("type = 'int'\nmax = 9007199254740992.0");
+        assert!(big.accepts(&json!(9_007_199_254_740_992_i64)));
+        assert!(!big.accepts(&json!(9_007_199_254_740_993_i64)));
+        let top = prop("type = 'int'\nmin = 9223372036854775807.0");
+        assert!(!top.accepts(&json!(i64::MAX)), "2^63 - 1 is below the bound 2^63");
+        assert!(top.accepts(&json!(u64::MAX)));
+        let huge = prop("type = 'int'\nmax = 1e300");
+        assert!(huge.accepts(&json!(u64::MAX)) && huge.accepts(&json!(i64::MIN)));
+        let float = prop("type = 'float'\nmin = -1.5");
+        assert_eq!(float.expected(), "float of at least -1.5");
+        assert!(float.accepts(&json!(-1.5)) && float.accepts(&json!(3)) && !float.accepts(&json!(-1.6)));
+        assert_eq!(prop("type = 'int'\nmax = 9").expected(), "int of at most 9");
+        // Without a range, a plain int still reads as before.
+        assert_eq!(prop("type = 'int'").expected(), "int");
+    }
+
+    #[test]
+    fn typed_lists_judge_every_element() {
+        let tags = prop("type = 'list'\nitems = 'string'\nmax_length = 3\npattern = '^[a-z]+$'");
+        assert_eq!(tags.expected(), "list of string matching ^[a-z]+$ of at most 3 characters");
+        assert!(tags.accepts(&json!([])) && tags.accepts(&json!(["ab", "cde"])));
+        assert!(!tags.accepts(&json!(["abcd"])) && !tags.accepts(&json!(["AB"])) && !tags.accepts(&json!([1])));
+        assert!(!tags.accepts(&json!(["ab", null])), "a null element is refused");
+        assert!(!tags.accepts(&json!("ab")), "a typed list is a list");
+        let scores = prop("type = 'list'\nitems = 'int'\nmin = 1\nmax = 5");
+        assert_eq!(scores.expected(), "list of int between 1 and 5");
+        assert!(scores.accepts(&json!([1, 5])) && !scores.accepts(&json!([0])) && !scores.accepts(&json!([2.5])));
+        let levels = prop("type = 'list'\nitems = 'enum'\nvalues = ['low', 'high']");
+        assert_eq!(levels.expected(), "list of one of low|high");
+        assert!(levels.accepts(&json!(["low"])) && !levels.accepts(&json!(["mid"])));
+        let days = prop("type = 'list'\nitems = 'date'");
+        assert!(days.accepts(&json!(["2026-10-17"])) && !days.accepts(&json!(["2026-13-01"])));
+        // Without items a list is unchecked, as before.
+        let any = prop("type = 'list'");
+        assert!(any.accepts(&json!([null, 1, "x", [2]])));
+        assert_eq!(any.expected(), "list");
+    }
+
+    fn compile_err(toml_text: &str) -> String {
+        Schema::from_toml(toml_text).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn typed_property_declarations_compile_only_when_consistent() {
+        let ok = "[object_types.a]\nproperties.n = { type = 'int', min = 0, max = 10 }\n\
+                  properties.xs = { type = 'list', items = 'float', min = 0 }\n\
+                  properties.d = { type = 'date' }\n\
+                  [interfaces.i]\nproperties.m = { type = 'float', max = 1 }\n";
+        Schema::from_toml(ok).unwrap();
+        for (def, needle) in [
+            ("{ type = 'string', min = 1 }", "not on string"),
+            ("{ type = 'list', min = 1 }", "not on list"),
+            ("{ type = 'list', items = 'string', max = 1 }", "not on list of string"),
+            ("{ type = 'int', min = 5, max = 1 }", "min 5 is above max 1"),
+            ("{ type = 'float', max = inf }", "max must be a finite number"),
+            ("{ type = 'float', min = nan }", "min must be a finite number"),
+            ("{ type = 'string', items = 'string' }", "items is allowed on a list only"),
+            ("{ type = 'list', items = 'list' }", "items may not be list"),
+            ("{ type = 'list', items = 'json' }", "items may not be json"),
+            ("{ type = 'list', items = 'enum' }", "needs values"),
+        ] {
+            let e = compile_err(&format!("[object_types.a]\nproperties.p = {def}\n"));
+            assert!(e.contains("a.p:") && e.contains(needle), "{def}: {e}");
+        }
+        let e = compile_err("[interfaces.i]\nproperties.p = { type = 'bool', max = 1 }\n");
+        assert!(e.contains("interface i.p:"), "{e}");
+        // Constructs that compiled before keep compiling (D7): an empty plain
+        // enum is a lint finding, and interface patterns are not compiled.
+        Schema::from_toml("[object_types.a]\nproperties.level = { type = 'enum', values = [] }\n").unwrap();
+        Schema::from_toml("[interfaces.i]\nproperties.p = { type = 'string', pattern = '(' }\n").unwrap();
+    }
+
+    #[test]
+    fn unique_tuples_name_comparable_properties() {
+        let base = "[interfaces.coded]\nproperties.code = { type = 'string' }\n\
+                    [object_types.party]\nproperties.email = { type = 'string' }\nproperties.score = { type = 'float' }\n\
+                    [object_types.person]\nextends = 'party'\nimplements = ['coded']\nproperties.born = { type = 'date' }\n";
+        assert!(Schema::from_toml(&format!("{base}[object_types.person.unique]\n")).is_err(), "a list of tuples");
+        let s = Schema::from_toml(&format!("{base}[object_types.extra]\nunique = []\n")).unwrap();
+        assert!(s.object_types["extra"].unique.is_empty());
+        let with = |unique: &str| {
+            Schema::from_toml(
+                &base.replace("[object_types.person]\n", &format!("[object_types.person]\nunique = {unique}\n")),
+            )
+        };
+        // Own, inherited and interface properties may be members.
+        with("[['email'], ['born', 'code']]").unwrap();
+        for (unique, needle) in [
+            ("[[]]", "needs at least one property"),
+            ("[['email', 'email']]", "email is listed twice"),
+            ("[['nope']]", "nope is not a property of person"),
+            ("[['score']]", "person.score is float"),
+        ] {
+            let e = with(unique).unwrap_err().to_string();
+            assert!(e.contains("type person") && e.contains(needle), "{unique}: {e}");
+        }
+        // Members are checked in every subtype the tuple covers.
+        let e = compile_err(&format!(
+            "{}\n[object_types.vip]\nextends = 'person'\nproperties.email = {{ type = 'json' }}\n",
+            base.replace("[object_types.person]\n", "[object_types.person]\nunique = [['email']]\n")
+        ));
+        assert!(e.contains("vip.email is json"), "{e}");
+        // A synced type, or a synced subtype, may not declare unique.
+        let synced = "[object_types.order]\nunique = [['ref']]\nproperties.ref = { type = 'string' }\n\
+                      backing = { source = 'wh', table = 's.o', key = ['id'], sync = true }\n";
+        assert!(compile_err(synced).contains("it is synced from a table"));
+        let unsynced = synced.replace("sync = true", "sync = false");
+        Schema::from_toml(&unsynced).unwrap();
+        let sub = "[object_types.order]\nunique = [['ref']]\nproperties.ref = { type = 'string' }\n\
+                   [object_types.web_order]\nextends = 'order'\n\
+                   backing = { source = 'wh', table = 's.w', key = ['id'], sync = true }\n";
+        assert!(compile_err(sub).contains("its subtype web_order is synced"), "{}", compile_err(sub));
+    }
+
+    #[test]
+    fn link_declarations_compile_only_when_consistent() {
+        let types = "[object_types.a]\n[object_types.b]\n";
+        let link =
+            |body: &str| Schema::from_toml(&format!("{types}[link_types.r]\nfrom = ['a']\nto = ['b']\n{body}\n"));
+        link("card = '1..3'\ninverse_card = '0..1'\nproperties.since = { type = 'date', required = true }\nclosed = true")
+            .unwrap();
+        link("cardinality = 'one'\ncard = '1'").unwrap();
+        link("cardinality = 'one'\ncard = '1..'").unwrap();
+        for (body, needle) in [
+            ("card = '0'", "the maximum must be at least 1"),
+            ("card = '3..2'", "the minimum is above the maximum"),
+            ("inverse_card = '2..1'", "inverse_card 2..1: the minimum is above the maximum"),
+            ("cardinality = 'one'\ncard = '0..2'", "with cardinality = \"one\" the maximum must be absent or 1"),
+            ("symmetric = true\ninverse_card = '0..1'", "symmetric link type takes card only"),
+            ("properties.p = { type = 'string', pattern = '(' }", "properties.p: invalid pattern"),
+            ("properties.p = { type = 'string', min = 0 }", "properties.p: min and max are allowed"),
+        ] {
+            let e = link(body).unwrap_err().to_string();
+            assert!(e.contains("link type r:") && e.contains(needle), "{body}: {e}");
+        }
+        // A minimum needs the end it counts from.
+        let e = Schema::from_toml(&format!("{types}[link_types.r]\nto = ['b']\ncard = '1..'\n")).unwrap_err();
+        assert!(e.to_string().contains("needs a non-empty from"), "{e}");
+        let e = Schema::from_toml(&format!("{types}[link_types.r]\nfrom = ['a']\ninverse_card = '1'\n")).unwrap_err();
+        assert!(e.to_string().contains("needs a non-empty to"), "{e}");
+        Schema::from_toml(&format!("{types}[link_types.r]\ncard = '0..2'\n")).unwrap();
+        // No minimum on links a backing writes: a join table, or a foreign key.
+        let e =
+            link("card = '1..'\nbacking = { source = 'wh', table = 's.ab', from = 'a_id', to = 'b_id' }").unwrap_err();
+        assert!(e.to_string().contains("a backing writes"), "{e}");
+        let fk = "[object_types.a]\nbacking = { source = 'wh', table = 's.a', key = ['id'], links = { r = 'b_id' } }\n\
+                  [object_types.b]\n[link_types.r]\nfrom = ['a']\nto = ['b']\n";
+        let e = Schema::from_toml(&format!("{fk}inverse_card = '1..'\n")).unwrap_err();
+        assert!(e.to_string().contains("a backing writes"), "{e}");
+        Schema::from_toml(&format!("{fk}inverse_card = '0..1'\n")).unwrap();
+    }
+
+    #[test]
+    fn instructions_are_bounded() {
+        let long = "x".repeat(MAX_INSTRUCTION_CHARS + 1);
+        let e = compile_err(&format!("[object_types.a]\ninstruction = '{long}'\n"));
+        assert!(e.contains("type a: instruction has 1001 characters"), "{e}");
+        let e = compile_err(&format!("[object_types.a]\n[link_types.r]\ninstruction = '{long}'\n"));
+        assert!(e.contains("link type r: instruction has 1001"), "{e}");
+        let fits = "é".repeat(MAX_INSTRUCTION_CHARS);
+        Schema::from_toml(&format!("[object_types.a]\ninstruction = '{fits}'\n")).unwrap();
+    }
+
+    #[test]
+    fn layers_merge_the_typed_object_fields() {
+        let mut s = Schema::from_toml(
+            "[object_types.a]\nproperties.x = { type = 'string' }\nproperties.y = { type = 'string' }\n\
+             unique = [['x']]\nclosed = true\ninstruction = 'Create one per x.'\n",
+        )
+        .unwrap();
+        s.extend_toml("[object_types.a]\ndescription = 'A'\n").unwrap();
+        let a = &s.object_types["a"];
+        assert_eq!(
+            (a.unique.clone(), a.closed, a.instruction.as_str()),
+            (vec![vec!["x".to_string()]], true, "Create one per x.")
+        );
+        s.extend_toml("[object_types.a]\nunique = [['y']]\ninstruction = 'Per y.'\nclosed = false\n").unwrap();
+        let a = &s.object_types["a"];
+        assert_eq!((a.unique.clone(), a.closed, a.instruction.as_str()), (vec![vec!["y".to_string()]], true, "Per y."));
+    }
+
+    #[test]
+    fn typed_features_are_noticed_wherever_they_are_declared() {
+        assert!(!Schema::enterprise().uses_typed_features());
+        assert_eq!(Schema::enterprise().min_writer(), None);
+        let base = "[object_types.a]\nproperties.s = { type = 'string' }\n[object_types.b]\n[link_types.r]\nfrom = ['a']\nto = ['b']\n";
+        for extra in [
+            "[object_types.c]\nproperties.d = { type = 'date' }\n",
+            "[object_types.c]\nproperties.n = { type = 'int', min = 0 }\n",
+            "[object_types.c]\nproperties.n = { type = 'float', max = 1 }\n",
+            "[object_types.c]\nproperties.l = { type = 'list', items = 'string' }\n",
+            "[interfaces.i]\nproperties.d = { type = 'date' }\n",
+            "[object_types.c]\nproperties.s = { type = 'string' }\nunique = [['s']]\n",
+            "[object_types.c]\nclosed = true\n",
+            "[object_types.c]\ninstruction = 'x'\n",
+            "[link_types.q]\nproperties.since = { type = 'string' }\n",
+            "[link_types.q]\nclosed = true\n",
+            "[link_types.q]\ncard = '0..1'\n",
+            "[link_types.q]\ninverse_card = '0..1'\n",
+            "[link_types.q]\ninstruction = 'x'\n",
+            "[shapes.sh]\ntarget = 'a'\nproperties = [{ path = 'prop.s', datatype = 'date' }]\n",
+        ] {
+            let s = Schema::from_toml(&format!("{base}{extra}")).unwrap();
+            assert!(s.uses_typed_features(), "{extra}");
+            assert_eq!(s.min_writer(), Some(TYPED_WRITER), "{extra}");
+        }
+        assert!(!Schema::from_toml(base).unwrap().uses_typed_features());
     }
 }

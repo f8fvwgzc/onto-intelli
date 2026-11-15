@@ -945,8 +945,8 @@ fn type_name(ty: PropType) -> String {
 }
 
 /// Does a literal fit a datatype? The JSON shape is checked (`enum` and
-/// `text` are strings, `timestamp` an integer or a string); values of an enum
-/// are checked by `in`, not here.
+/// `text` are strings, `timestamp` an integer or a string, `date` a
+/// `YYYY-MM-DD` day); values of an enum are checked by `in`, not here.
 pub fn datatype_ok(ty: PropType, v: &Value) -> bool {
     match ty {
         PropType::String | PropType::Text | PropType::Enum => v.is_string(),
@@ -954,6 +954,7 @@ pub fn datatype_ok(ty: PropType, v: &Value) -> bool {
         PropType::Float => v.is_number(),
         PropType::Bool => v.is_boolean(),
         PropType::Timestamp => v.is_i64() || v.is_string(),
+        PropType::Date => v.as_str().is_some_and(crate::time::is_date),
         PropType::List => v.is_array(),
         PropType::Json => true,
     }

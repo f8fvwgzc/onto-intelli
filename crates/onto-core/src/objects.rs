@@ -148,6 +148,8 @@ pub fn coerce(def: &PropertyDef, value: &Value) -> Option<Value> {
             Value::String(s) => parse_ts(s).or_else(|| time_of_day(s)).map(|x| json!(x)),
             _ => None,
         },
+        // A date or date-time string, or epoch milliseconds: its UTC calendar day.
+        PropType::Date => crate::time::date_of(value).map(Value::String),
         PropType::List => Some(match value {
             Value::Array(_) => value.clone(),
             other => json!([other]),

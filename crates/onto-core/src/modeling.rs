@@ -619,7 +619,7 @@ fn prop_type(column: &str, data_type: &str, enum_values: &[String]) -> (PropType
 
 fn param_type(ty: PropType) -> Option<ParamType> {
     Some(match ty {
-        PropType::String | PropType::Timestamp => ParamType::String,
+        PropType::String | PropType::Timestamp | PropType::Date => ParamType::String,
         PropType::Text => ParamType::Text,
         PropType::Int => ParamType::Int,
         PropType::Float => ParamType::Float,
@@ -1561,6 +1561,9 @@ impl OntologyDraft {
                         description: p.description.clone(),
                         pattern: p.pattern.clone(),
                         max_length: None,
+                        min: None,
+                        max: None,
+                        items: None,
                     },
                 )
             })

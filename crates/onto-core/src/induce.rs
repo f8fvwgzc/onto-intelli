@@ -417,6 +417,12 @@ pub fn read_value(def: &PropertyDef, cell: &str) -> std::result::Result<Value, S
             }
             Value::from(cell)
         }
+        PropType::Date => {
+            if !crate::time::is_date(cell) {
+                return Err("not a YYYY-MM-DD date".into());
+            }
+            Value::from(cell)
+        }
         PropType::String | PropType::Text | PropType::Enum => Value::from(cell),
         PropType::Json => serde_json::from_str(cell).map_err(|e| format!("not JSON ({e})"))?,
         PropType::List => return Err("list properties are not read from a sheet cell".into()),

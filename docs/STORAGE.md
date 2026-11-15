@@ -136,6 +136,31 @@ effect), makes it refuse the tenant. Before starting such a build:
 
 Rolling forward again needs nothing: the newer build reads every version.
 
+**Writer version.** This build writes as writer version 2
+(`store::WRITER_VERSION`). A commit that stores a schema using a typed
+declaration (a `date` property, `items`, `min` or `max`; an object type's
+`unique`, `closed` or `instruction`; a link type's `properties`, `closed`,
+`card`, `inverse_card` or `instruction`; see [SCHEMA.md](SCHEMA.md#property-types-and-typed-declarations)
+and docs/design/TYPED.md D8) raises `head.min_writer` to 2 in the same
+transaction (`GREATEST`, so it never falls). That covers `schema.apply`,
+approved proposals, file imports, reverts, undo, pack installs, the first
+version of a tenant and config-mode file changes. A build older than this
+one then refuses every state-changing write on the tenant with
+`unavailable: tenant requires a newer onto-intelli (writer version 2; …)`,
+instead of writing past rules it does not judge or storing a schema without
+the declarations. Removing the declarations later does not lower it.
+Upgrade every replica before the first typed declaration. To roll back:
+
+1. Remove the typed declarations with ordinary schema changes
+   (`schema.apply`): put the properties, object types and link types again
+   without the new fields, and retype `date` properties (to `string`, which
+   keeps every value), so the head schema uses none of them. An older build
+   cannot read a head version that still holds a `date` property at all.
+2. As the operator, run `UPDATE <tenant schema>.head SET min_writer = 1;`
+   (for example `UPDATE onto_acme.head SET min_writer = 1;`). This step is
+   deliberately manual. `MemoryStore::set_min_writer` does the same for an
+   in-memory store.
+
 **Reserved tenant ids.** Since the change feed, `{prefix}_sys` (`onto_sys`)
 is the deployment's shared schema (the `wake` table), so the tenant ids
 `sys` and `_sys` (any case) are refused. A tenant created under such an id

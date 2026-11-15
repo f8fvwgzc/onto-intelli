@@ -5,7 +5,7 @@ import type { ActionType, InterfaceType, Json, LinkType, ObjectType, ParamDef, P
 import { Button, Checkbox, Field, IconButton, Input, Select, TagInput, Textarea, cx } from "./ui";
 
 export const NAME_RE = /^[a-z][a-z0-9_]*$/;
-const PROP_TYPES = ["string", "text", "int", "float", "bool", "timestamp", "enum", "list", "json"];
+const PROP_TYPES = ["string", "text", "int", "float", "bool", "timestamp", "date", "enum", "list", "json"];
 const PARAM_TYPES = ["entity", "string", "text", "int", "float", "bool", "enum"];
 const CATEGORIES = ["thing", "actor", "container", "artifact", "knowledge"];
 

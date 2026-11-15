@@ -39,9 +39,10 @@ use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::{AssertSqlSafe, Row};
 use tokio::runtime::{Handle, Runtime, RuntimeFlavor};
 
+pub use super::WRITER_VERSION;
 use super::{
     CHANGES_META_NOTICE, CommitRecord, EmbedFn, NoticeFn, REPLICATED_KV, Snapshot, Store, StoreNotice, StoreStats,
-    VectorFilter, VersionRecord, WriteBatch,
+    VectorFilter, VersionRecord, WriteBatch, newer_writer_required,
 };
 use crate::changes::{
     ChangeRecord, ChangeRetention, ChangeVacuum, ChangesMeta, ConsumerLag, Cursor, Gap, GapReason, GapStats,
@@ -86,10 +87,6 @@ pub const MIGRATIONS: &[(i32, &str, &str)] = &[
 /// Most targets [`Store::outbox_state_counts`] reports (a guard: endpoints
 /// and writeback targets are capped far below it).
 const MAX_STATS_TARGETS: i64 = 1000;
-/// This build's writer version. A tenant whose `head.min_writer` is higher
-/// refuses this build's writes (builds before this one never read it; the
-/// gap trigger covers them).
-pub const WRITER_VERSION: i32 = 1;
 /// Above this many entities without vectors, a backfill drops the HNSW
 /// index and builds it once at the end (much faster than row by row).
 const REBUILD_INDEX_ABOVE: i64 = 20_000;
@@ -669,16 +666,16 @@ fn stored_n(n: i32) -> u32 {
 }
 
 /// Lock the commit head for a state-changing write and return its sequence.
-/// A tenant that requires a newer writer than this build is refused.
+/// A tenant that requires a newer writer than [`WRITER_VERSION`] is refused
+/// (builds before migration 0009 never read `min_writer`; the gap trigger
+/// covers them).
 async fn lock_head(tx: &mut sqlx::transaction::Transaction<'_, sqlx::Postgres>, head: &str) -> Result<i64> {
     let (seq, min_writer): (i64, i32) =
         sqlx::query_as(sql(format!("SELECT seq, min_writer FROM {head} WHERE id = 1 FOR UPDATE")))
             .fetch_one(&mut **tx)
             .await?;
     if min_writer > WRITER_VERSION {
-        return Err(Error::Unavailable(format!(
-            "tenant requires a newer onto-intelli (writer version {min_writer}; this build writes as {WRITER_VERSION})"
-        )));
+        return Err(newer_writer_required(min_writer));
     }
     Ok(seq)
 }
@@ -1099,6 +1096,14 @@ impl Store for PgStore {
         })
     }
 
+    fn min_writer(&self) -> Result<i32> {
+        let pool = self.pool.clone();
+        let th = self.t("head");
+        self.block(async move {
+            Ok(sqlx::query_scalar(sql(format!("SELECT min_writer FROM {th} WHERE id = 1"))).fetch_one(&pool).await?)
+        })
+    }
+
     fn commits_since(&self, seq: u64, limit: usize) -> Result<Vec<CommitRecord>> {
         let pool = self.pool.clone();
         let tc = self.t("commits");
@@ -1186,6 +1191,7 @@ impl Store for PgStore {
         let bumps = b.changes_state();
         let rec = b.commit_record(0, &origin);
         let expect = b.expect_seq;
+        let min_writer = b.min_writer;
         // Serialize documents on the caller's thread.
         let keep: std::collections::HashSet<&str> = b.keep_vectors.iter().map(String::as_str).collect();
         let put_e: Vec<EntityRow> = b
@@ -1304,13 +1310,21 @@ impl Store for PgStore {
                 .await?;
             }
             let mut seq: i64 = 0;
-            if bumps {
+            if bumps || min_writer.is_some() {
                 seq = lock_head(&mut tx, &tables.head).await?;
-                if let Some(expected) = expect
+                if bumps
+                    && let Some(expected) = expect
                     && expected as i64 != seq
                 {
                     return Err(Error::Stale(format!("store is at commit {seq}, batch was staged at {expected}")));
                 }
+            }
+            // The writer fence rises with the write that needs it, never falls.
+            if let Some(v) = min_writer {
+                sqlx::query(sql(format!("UPDATE {} SET min_writer = GREATEST(min_writer, $1) WHERE id = 1", tables.head)))
+                    .bind(v)
+                    .execute(&mut *tx)
+                    .await?;
             }
             for chunk in del_l.chunks(CHUNK) {
                 let (s, r, d) = split3(chunk);
