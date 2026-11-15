@@ -410,6 +410,9 @@ instead of 90.
 
 - Comments run from `//` to the end of the line. There are no `#` comments, because colours are strings:
   `@color("#rrggbb")`.
+- A line ends at `\n`, `\r\n` or a lone `\r`, for comments, for the raw line break a string may not hold,
+  and for diagnostic positions. *(Stage 4 fix: a lone `\r` was whitespace, so a file with classic Mac line
+  breaks reported every error on line 1 and a comment ran to the end of the file.)*
 - A fraction needs a digit after the `.`, so `1..5` lexes as `1`, `..`, `5`, and `-5..-1` splits
   correctly.
 - A number may not be directly followed by an identifier character. An integer is read as `f64`;
@@ -454,6 +457,12 @@ link property is an error.
 a type other than `enum` (where nothing reads it). Without `@values` such a property could not round-trip.
 On an `enum` or `[enum(…)]` property, `@values` is an error.
 
+*Unique tuples (stage 4 fix):* a type's header `@unique(…)` tuples are read verbatim, in the order written, a
+repeated tuple included. Compile accepts a repeated tuple in one layer, so a stored schema may hold one, and
+the round trip must keep it. A property's `@unique` adds its one-member tuple after the header's, unless the
+header already lists that tuple. Merging a layer onto an existing type still unions (§4.1), so there a
+repeated tuple is added once.
+
 ### 8.3 Parser, diagnostics, layering
 
 `dsl::parse(text) -> Result<Layer, Vec<Diagnostic>>` is a hand-written lexer and recursive-descent parser
@@ -464,6 +473,13 @@ The parser enforces these bounds:
 
 - input of at most 1 MiB;
 - at most 100 diagnostics, then an overflow note.
+
+The parser also reports, beyond the grammar *(recorded in stage 4)*:
+
+- a type, link type, interface or property declared twice in one text (a layer states each once; the second
+  would silently replace or merge into the first);
+- a missing `}`, at the declaration keyword that follows it (a keyword followed by `:` is still a property
+  named like it), so the next declaration parses normally on top of the depth-0 recovery.
 
 `Schema::extend_dsl(text)` merges the layer with the same function that merges a TOML layer. Split
 `extend_toml` into parsing plus a shared `extend_layer`, then compile. The merge rules:
@@ -503,7 +519,7 @@ The options:
 
 - `format`: `full` prints every covered field. `compact` is for agents. It drops `label`, `color`, `icon`,
   `weight` and property descriptions, and keeps types, constraints, states, cardinality, type and link
-  descriptions, and instructions.
+  descriptions, and instructions. An interface's description counts as a type description and is kept.
 - `kinds`: the object types or interfaces to focus on. The output holds the closure C of the focus kinds,
   their ancestors and their interfaces. It also holds:
   - every link type whose `from` or `to` side is empty, or names an endpoint e with `kind_is(k, e)` for
@@ -514,7 +530,13 @@ The options:
   comment (`// also referenced: person, team`), never as declarations. An unknown focus name is an error.
 - `max_bytes`: stop at a declaration boundary. `truncated` and `omitted` say what was left out (each
   omitted declaration as its keyword and name: `type ticket`, `link assigned_to`). The default
-  is 32 KiB on the action and MCP surfaces, and none in the library or CLI.
+  is 32 KiB on the action and MCP surfaces, and none in the library or CLI. *(Stage 4 fix:)* the bound
+  counts every byte of `text`. The marker line always stays, so a `max_bytes` smaller than the marker line
+  yields the marker alone (a rendering for reading must never pass for an editable layer). After it, the
+  `// also referenced` comment and then each declaration either fit whole or are left out together with
+  everything after them. A bounded rendering is therefore a prefix of the unbounded one, and `truncated`
+  holds exactly when `omitted` is non-empty. A truncated `full` rendering without `kinds` carries no marker:
+  it holds whole declarations only, so it is still a valid layer of what it holds.
 
 A `compact` or `kinds` render starts with a marker line, `// onto render: compact kinds=issue,task`, so
 that it is never mistaken for an editable layer.

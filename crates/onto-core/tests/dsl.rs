@@ -8,7 +8,9 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -462,6 +464,52 @@ fn input_and_diagnostics_are_bounded() {
     assert_eq!(diagnostics(&"#".repeat(500)).len(), MAX_DIAGNOSTICS + 1);
 }
 
+#[test]
+fn many_unique_annotations_parse_and_layer_in_linear_time() {
+    // Near the 1 MiB bound: a header tuple and a property marked @unique for
+    // each of n properties. The tuple bookkeeping, and the merge onto an
+    // existing type, must not be quadratic in their number.
+    let n = MAX_INPUT_BYTES / 40;
+    let mut text = String::from("type a");
+    for i in 0..n {
+        let _ = write!(text, " @unique(q{i})");
+    }
+    text.push_str(" {\n");
+    for i in 0..n {
+        let _ = writeln!(text, "q{i}: string @unique");
+    }
+    text.push('}');
+    assert!(text.len() <= MAX_INPUT_BYTES, "{} bytes", text.len());
+    let start = Instant::now();
+    let parsed = dsl::parse(&text);
+    let parsing = start.elapsed();
+    let l = parsed.unwrap_or_else(|d| panic!("{:?}", &d[..d.len().min(3)]));
+    assert_eq!(l.object_types["a"].unique.len(), n, "a property's tuple the header lists is not added again");
+    let mut s = Schema::from_toml("[object_types.a]\n").unwrap();
+    let start = Instant::now();
+    s.extend_dsl(&text).unwrap();
+    let layering = start.elapsed();
+    assert_eq!(s.object_types["a"].unique.len(), n);
+    let bound = Duration::from_secs(5);
+    assert!(parsing < bound && layering < bound, "{n} tuples: parsing took {parsing:?}, layering {layering:?}");
+}
+
+#[test]
+fn a_lone_carriage_return_breaks_lines_like_a_line_feed() {
+    // A comment ends at a lone \r, so the next line still parses.
+    let l = layer("// lead\rtype a // trailing\r{ x: int // after\r}\r");
+    assert!(l.object_types["a"].properties.contains_key("x"));
+    // Diagnostics count classic Mac line breaks as they count \n and \r\n.
+    for brk in ["\n", "\r\n", "\r"] {
+        let text = ["type a {", "  x: strin", "}", "", "type b @nope", ""].join(brk);
+        let at: Vec<(usize, usize)> = diagnostics(&text).iter().map(|d| (d.line, d.column)).collect();
+        assert_eq!(at, [(2, 6), (5, 8)], "{brk:?}");
+    }
+    let d = diagnostics("\r  // onto render: full kinds=issue\rtype a\r");
+    assert_eq!((d[0].line, d[0].column), (2, 3));
+    assert!(messages("type a @description(\"two\rlines\")").contains("may not span lines"));
+}
+
 /// Feed `text`, every prefix of it and a deterministic set of byte
 /// mutations of it to the parser.
 fn parse_without_panic(text: &str) {
@@ -470,7 +518,7 @@ fn parse_without_panic(text: &str) {
     }
     let _ = dsl::parse(text);
     let replacements =
-        [b'"', b'\'', b'{', b'}', b'(', b')', b'@', b'.', b'-', b'\\', b'\n', b'0', b'x', b'|', 0xC3, 0x80];
+        [b'"', b'\'', b'{', b'}', b'(', b')', b'@', b'.', b'-', b'\\', b'\n', b'\r', b'0', b'x', b'|', 0xC3, 0x80];
     let bytes = text.as_bytes();
     for (n, i) in (0..bytes.len()).step_by(3).enumerate() {
         let mut mutated = bytes.to_vec();
@@ -529,7 +577,10 @@ fn layers_merge_by_the_rules_of_each_format() {
     b.extend_toml("[link_types.tags]\nfrom = ['order']\nto = ['tag']\n").unwrap();
     assert!(b.link_types["tags"].backing.is_none());
 
-    // Unique tuples merge by union.
+    // Unique tuples merge by union (a tuple the layer repeats is added once).
+    let mut v = Schema::from_toml("[object_types.a]\nproperties.x = { type = 'string' }\n").unwrap();
+    v.extend_dsl("type a @unique(x) @unique(x)").unwrap();
+    assert_eq!(v.object_types["a"].unique, vec![strings(&["x"])]);
     let mut u = Schema::from_toml(
         "[object_types.a]\nproperties.x = { type = 'string' }\nproperties.y = { type = 'string' }\nunique = [['x']]\n",
     )
@@ -636,6 +687,24 @@ fn every_field_the_language_covers_round_trips() {
 }
 
 #[test]
+fn header_unique_tuples_are_kept_as_written_and_round_trip() {
+    // Compile accepts a repeated tuple in one layer, so a stored schema may
+    // hold one: header tuples are read verbatim, so it round-trips.
+    let s = Schema::from_toml(
+        "[object_types.a]\nproperties.x = { type = 'string' }\nproperties.y = { type = 'string' }\n\
+         unique = [['x'], ['y'], ['x']]\n",
+    )
+    .unwrap();
+    let text = render(&s, &full()).text;
+    assert!(text.contains("type a @unique(x) @unique(y) @unique(x) {\n"), "{text}");
+    assert_round_trip(&s, "a repeated unique tuple");
+    // A property's @unique adds its tuple after the header's, unless the
+    // header already lists that tuple.
+    let l = layer("type a @unique(x) @unique(x) { x: string @unique y: string @unique }");
+    assert_eq!(l.object_types["a"].unique, vec![strings(&["x"]), strings(&["x"]), strings(&["y"])]);
+}
+
+#[test]
 fn compact_and_pruned_renderings_are_smaller_and_marked() {
     let s = common::layered(&["enterprise", "data-catalog", "code"]);
     let full_text = render(&s, &full()).text;
@@ -731,6 +800,34 @@ fn max_bytes_stops_at_a_declaration_boundary() {
     // The marker stays even when nothing else fits.
     let marked = render(&s, &RenderOptions { format: Format::Compact, max_bytes: Some(5), ..full() });
     assert_eq!(marked.text, "// onto render: compact\n");
+    // Nothing is left out of an empty schema, however small the bound.
+    let empty = render(&Schema::empty(), &RenderOptions { format: Format::Compact, max_bytes: Some(5), ..full() });
+    assert_eq!((empty.text.as_str(), empty.truncated), ("// onto render: compact\n", false));
+}
+
+#[test]
+fn max_bytes_counts_the_also_referenced_comment() {
+    let mut s = Schema::empty();
+    s.extend_dsl(CLOSURE).unwrap();
+    let options = |max_bytes| RenderOptions { kinds: strings(&["ticket"]), max_bytes, ..full() };
+    let whole = render(&s, &options(None));
+    let marker = "// onto render: full kinds=ticket\n";
+    let also = "// also referenced: person, unrelated\n";
+    assert!(whole.text.starts_with(&format!("{marker}{also}\n")), "{}", whole.text);
+    let declared = whole.kinds.len() + whole.link_types.len();
+    for max in 0..=whole.text.len() + 1 {
+        let r = render(&s, &options(Some(max)));
+        assert!(r.text.len() <= max.max(marker.len()), "{max}: {} bytes", r.text.len());
+        assert!(r.text.starts_with(marker), "{max}: the marker always stays");
+        assert!(whole.text.starts_with(&r.text), "{max}: a bounded render is a prefix of the whole one");
+        assert_eq!(r.truncated, !r.omitted.is_empty(), "{max}");
+        assert_eq!(r.kinds.len() + r.link_types.len() + r.omitted.len(), declared, "{max}");
+    }
+    // The comment fits whole, or it is left out with every declaration.
+    let r = render(&s, &options(Some(marker.len() + also.len() - 1)));
+    assert_eq!((r.text.as_str(), r.truncated, r.omitted.len()), (marker, true, declared));
+    let r = render(&s, &options(Some(marker.len() + also.len())));
+    assert_eq!((r.text, r.truncated, r.omitted.len()), (format!("{marker}{also}"), true, declared));
 }
 
 #[test]

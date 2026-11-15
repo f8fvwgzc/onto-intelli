@@ -2,7 +2,7 @@
 //! shapes and analysis settings, loaded from TOML at runtime and merged in
 //! layers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -433,6 +433,21 @@ pub struct LinkBacking {
     pub to: String,
 }
 
+/// Append the items of `more` that `list` does not hold yet, in order (an
+/// item `more` repeats is appended once). A set keeps it linear, so a large
+/// layer merges in linear time.
+fn union_into<T: Ord + Clone>(list: &mut Vec<T>, more: Vec<T>) {
+    if more.is_empty() {
+        return;
+    }
+    let mut present: BTreeSet<T> = list.iter().cloned().collect();
+    for item in more {
+        if present.insert(item.clone()) {
+            list.push(item);
+        }
+    }
+}
+
 impl ObjectType {
     /// Layer an extension onto this type: properties, interfaces, derived
     /// properties and constraints are added; `unique` tuples are added too,
@@ -469,21 +484,13 @@ impl ObjectType {
         if !other.alert_states.is_empty() {
             self.alert_states = other.alert_states;
         }
-        for i in other.implements {
-            if !self.implements.contains(&i) {
-                self.implements.push(i);
-            }
-        }
+        union_into(&mut self.implements, other.implements);
         self.derived.extend(other.derived);
         self.constraints.merge(&other.constraints);
         if other.backing.is_some() {
             self.backing = other.backing;
         }
-        for tuple in other.unique {
-            if !self.unique.contains(&tuple) {
-                self.unique.push(tuple);
-            }
-        }
+        union_into(&mut self.unique, other.unique);
         if other.closed {
             self.closed = true;
         }
@@ -900,8 +907,11 @@ struct SchemaFile {
 /// rules (docs/design/TYPED.md section 8.3).
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Layer {
+    /// Interfaces by name; each replaces one of the same name.
     pub interfaces: BTreeMap<String, InterfaceType>,
+    /// Object types by name; each merges into one of the same name.
     pub object_types: BTreeMap<String, ObjectType>,
+    /// Link types by name; each replaces one of the same name.
     pub link_types: BTreeMap<String, LinkType>,
 }
 

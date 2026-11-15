@@ -49,8 +49,11 @@ const MARKER_REFUSAL: &str =
 /// characters).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Diagnostic {
+    /// The line, from 1 (a line ends at `\n`, `\r\n` or a lone `\r`).
     pub line: usize,
+    /// The column, from 1, in characters.
     pub column: usize,
+    /// What is wrong, and how to write it instead where that helps.
     pub message: String,
 }
 
@@ -210,10 +213,12 @@ impl<'a> Lexer<'a> {
         self.src[self.pos..].chars().nth(n)
     }
 
+    /// Consume one character. A line ends at `\n`, at `\r\n` (counted at
+    /// its `\n`) or at a lone `\r` (classic Mac line breaks).
     fn bump(&mut self) -> Option<char> {
         let c = self.peek()?;
         self.pos += c.len_utf8();
-        if c == '\n' {
+        if c == '\n' || (c == '\r' && self.peek() != Some('\n')) {
             self.line += 1;
             self.col = 1;
         } else {
@@ -222,7 +227,7 @@ impl<'a> Lexer<'a> {
         Some(c)
     }
 
-    /// Skip whitespace and `//` comments.
+    /// Skip whitespace and `//` comments (which end at any line break).
     fn skip_trivia(&mut self) {
         loop {
             match self.peek() {
@@ -230,7 +235,7 @@ impl<'a> Lexer<'a> {
                     self.bump();
                 }
                 Some('/') if self.peek_at(1) == Some('/') => {
-                    while self.peek().is_some_and(|c| c != '\n') {
+                    while self.peek().is_some_and(|c| c != '\n' && c != '\r') {
                         self.bump();
                     }
                 }
@@ -528,16 +533,17 @@ pub fn parse(text: &str) -> std::result::Result<Layer, Vec<Diagnostic>> {
 }
 
 /// Where the render marker starts, when the text (past a byte-order mark
-/// and whitespace) starts with one.
+/// and whitespace) starts with one. Lines count as the lexer counts them.
 fn marker_position(text: &str) -> Option<(usize, usize)> {
     let body = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let lead = &body[..body.len() - body.trim_start().len()];
-    if !body.trim_start().starts_with(RENDER_MARKER) {
+    let rest = body.trim_start();
+    if !rest.starts_with(RENDER_MARKER) {
         return None;
     }
-    let line = 1 + lead.matches('\n').count();
-    let column = 1 + lead.rsplit('\n').next().map_or(0, |l| l.chars().count());
-    Some((line, column))
+    let lead = body.len() - rest.len();
+    let mut lexer = Lexer { src: body, pos: 0, line: 1, col: 1 };
+    while lexer.pos < lead && lexer.bump().is_some() {}
+    Some((lexer.line, lexer.col))
 }
 
 /// A syntax error was reported; the caller skips to the next declaration.
@@ -944,9 +950,7 @@ impl<'a> Parser<'a> {
         if *self.peek() == Tok::LBrace {
             let body = self.body(Owner::Type, &format!("type {}", name.text))?;
             ty.properties = body.properties;
-            for tuple in body.unique {
-                push_unique(&mut ty.unique, tuple);
-            }
+            add_property_tuples(&mut ty.unique, body.unique);
         }
         if self.declare("type", &name) {
             self.layer.object_types.insert(name.text, ty);
@@ -1250,11 +1254,17 @@ fn scalar_type(word: &str) -> Option<PropType> {
     })
 }
 
-/// Add a unique tuple unless it is already there (union, as layers merge).
-fn push_unique(list: &mut Vec<Vec<String>>, tuple: Vec<String>) {
-    if !list.contains(&tuple) {
-        list.push(tuple);
+/// Append the one-member tuples of properties marked `@unique` after the
+/// header's tuples, skipping one the header already lists. Header tuples
+/// stay as written, a repeat included: compile accepts a repeated tuple, so
+/// a stored schema may hold one, and it must round-trip. The lookup is a
+/// set, so many annotations cost linear time.
+fn add_property_tuples(unique: &mut Vec<Vec<String>>, tuples: Vec<Vec<String>>) {
+    if tuples.is_empty() {
+        return;
     }
+    let header: BTreeSet<Vec<String>> = unique.iter().cloned().collect();
+    unique.extend(tuples.into_iter().filter(|t| !header.contains(t)));
 }
 
 fn category(word: &str) -> std::result::Result<Category, String> {
@@ -1291,7 +1301,7 @@ fn holds_enum(def: &PropertyDef) -> bool {
 
 fn type_annotation(ty: &mut ObjectType, a: &Ann) -> Applied {
     match a.name.as_str() {
-        "unique" => a.words().map(|t| push_unique(&mut ty.unique, t)),
+        "unique" => a.words().map(|t| ty.unique.push(t)),
         "closed" => a.flag().map(|()| ty.closed = true),
         "states" => a.words().map(|w| ty.states = w),
         "terminal" => a.words().map(|w| ty.terminal_states = w),
@@ -1384,22 +1394,29 @@ impl Format {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RenderOptions {
+    /// Every covered field (`full`, the default) or the agent subset
+    /// (`compact`).
     pub format: Format,
     /// Object types or interfaces to focus on; empty prints everything.
     pub kinds: Vec<String>,
-    /// Stop at the last declaration boundary within this many bytes.
+    /// Bound the text to this many bytes at a boundary: the marker line
+    /// always stays; the `// also referenced` comment and each declaration
+    /// fit whole or are left out with everything after them.
     pub max_bytes: Option<usize>,
 }
 
 /// A rendering of a schema's typed core.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Rendered {
+    /// The rendering. Under `max_bytes` it is at most that long, except
+    /// that the marker line always stays.
     pub text: String,
     /// Interfaces and object types declared in `text`, in order.
     pub kinds: Vec<String>,
     /// Link types declared in `text`, in order.
     pub link_types: Vec<String>,
-    /// Did `max_bytes` leave declarations out?
+    /// Did `max_bytes` leave declarations out (and with them, when it did
+    /// not fit, the `// also referenced` comment)?
     pub truncated: bool,
     /// The declarations `max_bytes` left out, in order, each as its
     /// keyword and name (`type ticket`, `link assigned_to`).
@@ -1416,21 +1433,22 @@ pub struct Rendered {
 pub fn render(schema: &Schema, options: &RenderOptions) -> Result<Rendered> {
     let compact = options.format == Format::Compact;
     let pick = Selection::new(schema, &options.kinds)?;
-    let mut head = String::new();
+    let mut marker = String::new();
     if compact || !options.kinds.is_empty() {
-        head.push_str(RENDER_MARKER);
-        head.push(' ');
-        head.push_str(options.format.name());
+        marker.push_str(RENDER_MARKER);
+        marker.push(' ');
+        marker.push_str(options.format.name());
         if !options.kinds.is_empty() {
-            head.push_str(" kinds=");
-            push_names(&mut head, &options.kinds, ",");
+            marker.push_str(" kinds=");
+            push_names(&mut marker, &options.kinds, ",");
         }
-        head.push('\n');
+        marker.push('\n');
     }
+    let mut also = String::new();
     if !pick.also.is_empty() {
-        head.push_str("// also referenced: ");
-        push_names(&mut head, &pick.also.iter().cloned().collect::<Vec<_>>(), ", ");
-        head.push('\n');
+        also.push_str("// also referenced: ");
+        push_names(&mut also, &pick.also.iter().cloned().collect::<Vec<_>>(), ", ");
+        also.push('\n');
     }
     let mut pieces: Vec<Piece> = Vec::new();
     for (name, iface) in schema.interfaces.iter().filter(|(n, _)| pick.has_kind(n)) {
@@ -1442,7 +1460,7 @@ pub fn render(schema: &Schema, options: &RenderOptions) -> Result<Rendered> {
     for (name, lt) in schema.link_types.iter().filter(|(n, _)| pick.has_link(n)) {
         pieces.push(Piece { keyword: "link", name, text: link_text(name, lt, compact) });
     }
-    Ok(assemble_pieces(head, &pieces, options.max_bytes))
+    Ok(assemble_pieces(marker, &also, &pieces, options.max_bytes))
 }
 
 /// One printed declaration.
@@ -1452,15 +1470,26 @@ struct Piece<'a> {
     text: String,
 }
 
-/// Join the declarations after `head`, separated by blank lines, stopping
-/// before the first that would take the text past `max_bytes`.
-fn assemble_pieces(head: String, pieces: &[Piece<'_>], max_bytes: Option<usize>) -> Rendered {
-    let mut out = Rendered { text: head, ..Rendered::default() };
+/// Lay out a rendering: the `marker` line (always, even past `max_bytes`:
+/// a rendering for reading must never pass for an editable layer), the
+/// `also` comment, then the declarations separated by blank lines. Under
+/// `max_bytes` the comment and each declaration fit whole, or are left out
+/// with everything after them, so a bounded rendering is a prefix of the
+/// unbounded one.
+fn assemble_pieces(marker: String, also: &str, pieces: &[Piece<'_>], max_bytes: Option<usize>) -> Rendered {
+    let fits = |len: usize| max_bytes.is_none_or(|max| len <= max);
+    let mut out = Rendered { text: marker, ..Rendered::default() };
+    if !also.is_empty() {
+        if !fits(out.text.len() + also.len()) {
+            out.cut(pieces);
+            return out;
+        }
+        out.text.push_str(also);
+    }
     for (i, piece) in pieces.iter().enumerate() {
         let sep = usize::from(!out.text.is_empty());
-        if max_bytes.is_some_and(|max| out.text.len() + sep + piece.text.len() > max) {
-            out.truncated = true;
-            out.omitted = pieces[i..].iter().map(|p| format!("{} {}", p.keyword, p.name)).collect();
+        if !fits(out.text.len() + sep + piece.text.len()) {
+            out.cut(&pieces[i..]);
             break;
         }
         if sep == 1 {
@@ -1471,6 +1500,14 @@ fn assemble_pieces(head: String, pieces: &[Piece<'_>], max_bytes: Option<usize>)
         list.push(piece.name.to_string());
     }
     out
+}
+
+impl Rendered {
+    /// Record that `max_bytes` left out the declarations `rest`.
+    fn cut(&mut self, rest: &[Piece<'_>]) {
+        self.truncated = true;
+        self.omitted = rest.iter().map(|p| format!("{} {}", p.keyword, p.name)).collect();
+    }
 }
 
 /// The declarations a rendering holds: everything, or the closure of the
@@ -1947,6 +1984,20 @@ mod tests {
         let third = lexer.next(&mut diags);
         assert_eq!((third.tok, third.line, third.col), (ident("x"), 2, 3));
         assert_eq!(diags.list.len(), 2, "a bare non-ASCII letter is not a name");
+    }
+
+    #[test]
+    fn a_lone_carriage_return_ends_a_line_and_a_comment() {
+        let mut lexer = Lexer::new("a\rb\r\nc\n\rd // note\re");
+        let mut diags = Diags::default();
+        let got: Vec<(Tok, usize, usize)> = std::iter::from_fn(|| {
+            let t = lexer.next(&mut diags);
+            (t.tok != Tok::Eof).then_some((t.tok, t.line, t.col))
+        })
+        .collect();
+        let want = [("a", 1), ("b", 2), ("c", 3), ("d", 5), ("e", 6)];
+        assert_eq!(got, want.iter().map(|(s, l)| (ident(s), *l, 1)).collect::<Vec<_>>());
+        assert!(diags.list.is_empty(), "{:?}", diags.list);
     }
 
     #[test]
