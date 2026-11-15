@@ -33,6 +33,7 @@
 //!   definition and adds a similar one in the same section probably meant a
 //!   rename, which keeps the data a delete would orphan.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -42,7 +43,7 @@ use serde_json::{Map, Value, json};
 pub use crate::action_types::Risk;
 use crate::action_types::{ActionType, Check};
 use crate::automate::{Automation, Enablements};
-use crate::engine::{ActionContext, Extra};
+use crate::engine::{ActionContext, Extra, LinkEnd, link_bounds, unique_text};
 use crate::graph::{Graph, LinkKey};
 use crate::locks::{self, LockViolation, SchemaLock};
 use crate::metrics::MetricDef;
@@ -51,7 +52,8 @@ use crate::policy::{self, Access, Principal, Role};
 use crate::proposals::Proposer;
 use crate::reason::{self, AddedFact, Closure, Fact, ReasonOptions};
 use crate::schema::{
-    Analysis, Cardinality, InterfaceType, LinkType, ObjectType, PropType, PropertyDef, Rule, Schema, TYPED_WRITER,
+    Analysis, Card, Cardinality, InterfaceType, LinkType, ObjectType, PropType, PropertyDef, ROW_ACCESS_PROPS, Rule,
+    Schema, TYPED_WRITER,
 };
 use crate::shape_model::{Shape, ShapePath};
 use crate::store::Store;
@@ -317,11 +319,34 @@ pub enum Migration {
         rel: Option<String>,
     },
     /// Accept a break that needs no data change (a renamed inverse, a kind or
-    /// relation kept as untyped data in a non-strict ontology).
+    /// relation kept as untyped data in a non-strict ontology). With a
+    /// `check` (one of [`ACKNOWLEDGE_CHECKS`]) it accepts instead the stored
+    /// data that a new enforced declaration breaks, for that check only: the
+    /// data stays and the declaration binds new writes (docs/design/TYPED.md
+    /// section 7.1). A bare `acknowledge` accepts none of those.
     Acknowledge {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         note: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        check: Option<String>,
     },
+}
+
+/// The checks an `acknowledge` may name: each accepts the issues of one
+/// detector of a new enforced declaration (docs/design/TYPED.md section
+/// 7.1). `unique_conflict`: objects that share a new unique tuple;
+/// `undeclared_property`: values a newly closed type does not declare;
+/// `link_properties`: links whose properties do not fit; `card`: objects
+/// outside new link-count bounds.
+pub const ACKNOWLEDGE_CHECKS: [&str; 4] = ["unique_conflict", "undeclared_property", "link_properties", "card"];
+
+impl Migration {
+    /// Does this migration use something the typed ontology added (an
+    /// `acknowledge` with a `check`)? A build before it would read it as a
+    /// bare `acknowledge` and drop the check from a stored change set.
+    pub fn uses_typed_features(&self) -> bool {
+        matches!(self, Migration::Acknowledge { check: Some(_), .. })
+    }
 }
 
 /// Changes applied together as one schema version.
@@ -352,7 +377,9 @@ impl SchemaChangeSet {
     /// `None`. Stored proposals and schema versions keep their change set,
     /// and an older build would drop the typed fields on its next write.
     pub fn min_writer(&self) -> Option<i32> {
-        self.changes.iter().any(SchemaChange::uses_typed_features).then_some(TYPED_WRITER)
+        let typed = self.changes.iter().any(SchemaChange::uses_typed_features)
+            || self.migrations.iter().any(Migration::uses_typed_features);
+        typed.then_some(TYPED_WRITER)
     }
 }
 
@@ -423,20 +450,46 @@ pub struct ChangeImpact {
     pub target: String,
     pub summary: String,
     pub breaking: bool,
-    /// Why it is breaking (each resolved by a migration, or listed in `needs_migration`).
+    /// Why it is breaking (each resolved by a migration, or listed in
+    /// `needs_migration`). A change that is not breaking lists here the
+    /// enforced declarations it removes or loosens ("drops unique (email)
+    /// of person"), which raise the plan's risk to at least medium
+    /// (docs/design/TYPED.md section 7.1).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reasons: Vec<String>,
     /// Entities in scope: of the kind (and its subtypes), or holding the property.
     pub entities: usize,
     /// Links in scope: of the relation, or touching removed entities. An
     /// edit of a link type that leaves its endpoints, cardinality, symmetry,
-    /// inverse and backing alone (a flag such as `transitive`, a weight, a
-    /// label) touches none; what it does to entailment is in the plan's
-    /// consequences.
+    /// inverse, backing, link properties, `closed`, `card` and
+    /// `inverse_card` alone (a flag such as `transitive`, a weight, a label,
+    /// an instruction) touches none; what it does to entailment is in the
+    /// plan's consequences.
     pub links: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sample: Vec<Id>,
 }
+
+/// The first stored objects or links one issue of a new enforced
+/// declaration names (docs/design/TYPED.md section 7.1).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueSample {
+    /// The check an `acknowledge` names to accept the issue (one of
+    /// [`ACKNOWLEDGE_CHECKS`]).
+    pub check: String,
+    /// The change the issue is attributed to (absent: the whole set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<usize>,
+    /// The issue's reason, with its count, as the change lists it.
+    pub reason: String,
+    /// Object ids, or links as `from -rel-> to`: at most
+    /// [`ISSUE_SAMPLES`], and only objects the planner may read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sample: Vec<String>,
+}
+
+/// Objects or links one [`IssueSample`] names at most.
+pub const ISSUE_SAMPLES: usize = 10;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MigrationSummary {
@@ -504,6 +557,12 @@ pub struct SchemaPlan {
     /// would stop (it stays inactive until a person enables it again).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lint: Vec<crate::lint::Finding>,
+    /// Samples of the stored data that new enforced declarations break, one
+    /// entry per issue (see [`IssueSample`]). They name objects, so they are
+    /// computed per reader: a stored plan (a proposal) holds none, and its
+    /// changes' reasons and `needs_migration` keep the counts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub issue_samples: Vec<IssueSample>,
 }
 
 /// What a plan's shape delta means.
@@ -597,6 +656,8 @@ impl SchemaPlan {
     /// that they are computed per reader), and the risk is reassessed
     /// without them.
     pub(crate) fn without_reader_facts(&mut self, set: &SchemaChangeSet) {
+        // Issue samples name the objects the planner may read.
+        self.issue_samples.clear();
         if self.consequences.is_none() {
             return;
         }
@@ -610,9 +671,11 @@ impl SchemaPlan {
 
     /// Take the reader-dependent parts of `fresh` (the same change set
     /// planned now, against the same schema version, for one reader): its
-    /// consequences and lock violations, and the risk they imply.
+    /// consequences, issue samples and lock violations, and the risk they
+    /// imply.
     pub(crate) fn with_reader_view(&mut self, fresh: &SchemaPlan, set: &SchemaChangeSet) {
         self.consequences = fresh.consequences.clone();
+        self.issue_samples = fresh.issue_samples.clone();
         self.shapes = fresh.shapes.clone();
         self.lint = fresh.lint.clone();
         self.locked_violations = fresh.locked_violations.clone();
@@ -918,17 +981,19 @@ impl SchemaChange {
     }
 
     /// Does this change declare something the typed ontology added (see
-    /// [`Schema::uses_typed_features`])? A build before it would drop those
-    /// fields from any stored document holding the change.
+    /// [`Schema::uses_typed_features`]), or carry a migration that does
+    /// ([`Migration::uses_typed_features`])? A build before it would drop
+    /// those fields from any stored document holding the change.
     pub fn uses_typed_features(&self) -> bool {
-        match self {
+        let declares = match self {
             SchemaChange::PutObjectType { def, .. } => def.uses_typed_features(),
             SchemaChange::PutProperty { def, .. } => def.uses_typed_features(),
             SchemaChange::PutLinkType { def, .. } => def.uses_typed_features(),
             SchemaChange::PutInterface { def, .. } => def.uses_typed_features(),
             SchemaChange::PutShape { def, .. } => def.uses_typed_features(),
             _ => false,
-        }
+        };
+        declares || self.migrations().iter().any(Migration::uses_typed_features)
     }
 
     fn migrations(&self) -> &[Migration] {
@@ -1090,6 +1155,7 @@ pub(crate) fn apply_one(s: &mut Schema, c: &SchemaChange) -> std::result::Result
             if let Some(b) = &mut ty.backing {
                 b.properties.remove(name);
             }
+            drop_unique_tuples(s, object_type, name);
         }
         SchemaChange::RenameProperty { object_type, from, to } => {
             check_new_name("property", to)?;
@@ -1119,6 +1185,7 @@ pub(crate) fn apply_one(s: &mut Schema, c: &SchemaChange) -> std::result::Result
                 renamed(&mut d.max);
             }
             let kinds: Vec<String> = s.object_types.keys().filter(|k| s.kind_is(k, object_type)).cloned().collect();
+            rename_unique_members(s, object_type, &kinds, from, to);
             for m in s.metrics.values_mut() {
                 if m.kind.as_ref().is_some_and(|k| kinds.contains(k)) {
                     renamed(&mut m.property);
@@ -1255,6 +1322,38 @@ pub(crate) fn apply_one(s: &mut Schema, c: &SchemaChange) -> std::result::Result
         SchemaChange::SetAnalysis { def } => s.analysis = def.clone(),
     }
     Ok(())
+}
+
+/// After `object_type.from` is renamed to `to`: rename the member in the
+/// enforced `unique` tuples of the type and of each descendant in `kinds`
+/// that inherits the property from it (one that declares `from` itself, or
+/// inherits it from a type in between, keeps its own), as the measured
+/// `constraints.unique` of the type follows the rename.
+fn rename_unique_members(s: &mut Schema, object_type: &str, kinds: &[String], from: &str, to: &str) {
+    let inherits = |k: &str| {
+        s.type_chain(k).iter().take_while(|t| t.name != object_type).all(|t| !t.properties.contains_key(from))
+    };
+    let follow: Vec<String> = kinds.iter().filter(|k| inherits(k)).cloned().collect();
+    for k in follow {
+        let Some(ty) = s.object_types.get_mut(&k) else { continue };
+        for member in ty.unique.iter_mut().flatten().filter(|m| *m == from) {
+            *member = to.to_string();
+        }
+    }
+}
+
+/// After `object_type.name` is deleted: drop the enforced `unique` tuples
+/// that name it on the type and on each descendant where the name no longer
+/// resolves (a tuple cannot name a property its type lacks; the plan warns
+/// and names the dropped tuple).
+fn drop_unique_tuples(s: &mut Schema, object_type: &str, name: &str) {
+    let lost: Vec<String> =
+        s.object_types.keys().filter(|k| s.kind_is(k, object_type) && s.prop_def(k, name).is_none()).cloned().collect();
+    for k in lost {
+        if let Some(ty) = s.object_types.get_mut(&k) {
+            ty.unique.retain(|tuple| !tuple.iter().any(|m| m == name));
+        }
+    }
 }
 
 fn glossary_map(s: &mut Schema, section: GlossarySection) -> &mut BTreeMap<String, String> {
@@ -1924,7 +2023,16 @@ fn link_key(l: &crate::model::Link) -> LinkKey {
 }
 
 /// Work out the impact and the migration of `set` against `base` and `g`.
-pub(crate) fn plan(base: &Schema, base_version: u64, g: &Graph, set: &SchemaChangeSet, strict: bool) -> Planned {
+/// Counts cover every object; issue samples name only objects `can_read`
+/// accepts (the planner's view, docs/design/TYPED.md D10).
+pub(crate) fn plan(
+    base: &Schema,
+    base_version: u64,
+    g: &Graph,
+    set: &SchemaChangeSet,
+    strict: bool,
+    can_read: &dyn Fn(&Entity) -> bool,
+) -> Planned {
     let mut plan = SchemaPlan { base_version, ..Default::default() };
     if set.changes.is_empty() {
         plan.errors.push("the change set is empty".into());
@@ -1976,6 +2084,12 @@ pub(crate) fn plan(base: &Schema, base_version: u64, g: &Graph, set: &SchemaChan
                 if mg.change.is_none() =>
             {
                 plan.errors.push("set-level value migrations need a property".into());
+            }
+            Migration::Acknowledge { check: Some(c), .. } if !ACKNOWLEDGE_CHECKS.contains(&c.as_str()) => {
+                push_error(
+                    &mut plan.errors,
+                    Some(format!("acknowledge: unknown check {c} (one of {})", ACKNOWLEDGE_CHECKS.join(", "))),
+                );
             }
             _ => {}
         }
@@ -2093,9 +2207,11 @@ pub(crate) fn plan(base: &Schema, base_version: u64, g: &Graph, set: &SchemaChan
                 || rel.is_some_and(|r| s.rels.contains(r))
         })
     };
+    // A bare acknowledge; one with a check accepts only that check's issues.
     let acknowledged = |change: Option<usize>| -> bool {
-        migs.iter()
-            .any(|mg| matches!(mg.m, Migration::Acknowledge { .. }) && (mg.change.is_none() || mg.change == change))
+        migs.iter().any(|mg| {
+            matches!(mg.m, Migration::Acknowledge { check: None, .. }) && (mg.change.is_none() || mg.change == change)
+        })
     };
 
     // Renames migrate their own data; the old names are not orphaned.
@@ -2132,14 +2248,6 @@ pub(crate) fn plan(base: &Schema, base_version: u64, g: &Graph, set: &SchemaChan
     let mut warnings: Vec<String> = Vec::new();
     let mut needs: Vec<String> = Vec::new();
     let mut breaking = false;
-    let add_reason = |impacts: &mut Vec<ChangeImpact>, at: Option<usize>, reason: String| {
-        if let Some(imp) = at.and_then(|i| impacts.get_mut(i)) {
-            imp.breaking = true;
-            if !imp.reasons.contains(&reason) {
-                imp.reasons.push(reason);
-            }
-        }
-    };
 
     // Entity issues, grouped by (kind, issue).
     for ((kind, issue), ents) in &per_kind {
@@ -2450,6 +2558,7 @@ pub(crate) fn plan(base: &Schema, base_version: u64, g: &Graph, set: &SchemaChan
     // so the plan is where they are judged: they resolve like values that no
     // longer fit; unresolved, a move that breaks the value needs a migration,
     // and a value stored before its rule moves on with a warning.
+    // (Migrations used there and by the typed detectors below.)
     let mut moved_used: HashSet<usize> = HashSet::new();
     let misfits = moved_misfits(base, &new, g, &fixes);
     for ((from, kind, prop), moves) in misfits {
@@ -2501,6 +2610,45 @@ pub(crate) fn plan(base: &Schema, base_version: u64, g: &Graph, set: &SchemaChan
                  before that rule and move unjudged (set_default, convert or drop_values would fix them)"
             ));
         }
+    }
+
+    // The typed ontology's enforced declarations (docs/design/TYPED.md
+    // section 7.1): stored data that a rule breaks where the set changes the
+    // effective rule (after inheritance and interfaces, renames aside), over
+    // the data as the migration planned so far leaves it; then what the set
+    // removes or loosens.
+    let old = renamed_base(base, set);
+    let ev = Evolution::new(&old, &new, g, set, &scopes, can_read);
+    let mut samples: Vec<IssueSample> = Vec::new();
+    let removed =
+        |kind: &str, prop: &str| per_kind.contains_key(&(kind.to_string(), Issue::RemovedProperty(prop.to_string())));
+    let mut r = Resolution {
+        impacts: &mut impacts,
+        fixes: &mut fixes,
+        link_del: &mut link_del,
+        warnings: &mut warnings,
+        needs: &mut needs,
+        used: &mut moved_used,
+        samples: &mut samples,
+        breaking: &mut breaking,
+    };
+    r.pass(&link_move, &migs, base, &new, |view| {
+        let mut issues = ev.closed_issues(view, &removed);
+        issues.extend(ev.link_property_issues(view));
+        issues
+    });
+    // Card maximums first: the links they delete count for the minimums.
+    r.pass(&link_move, &migs, base, &new, |view| ev.card_issues(view, true));
+    r.pass(&link_move, &migs, base, &new, |view| ev.card_issues(view, false));
+    // Unique tuples last: they compare the values the passes before leave.
+    r.pass(&link_move, &migs, base, &new, |view| ev.unique_issues(view));
+    for (at, reason, warning) in ev.loosening() {
+        if let Some(imp) = impacts.get_mut(at)
+            && !imp.reasons.contains(&reason)
+        {
+            imp.reasons.push(reason);
+        }
+        warnings.extend(warning);
     }
 
     // Build the migration.
@@ -2661,8 +2809,808 @@ pub(crate) fn plan(base: &Schema, base_version: u64, g: &Graph, set: &SchemaChan
     plan.needs_migration = needs;
     plan.warnings = warnings;
     plan.migration = summary;
+    plan.issue_samples = samples;
     plan.valid = plan.errors.is_empty();
     Planned { plan, schema: Some(new), mutations, redirects, reindex }
+}
+
+/// Add `reason` to the change at `at` (none: the whole set), which makes
+/// that change breaking.
+fn add_reason(impacts: &mut [ChangeImpact], at: Option<usize>, reason: String) {
+    if let Some(imp) = at.and_then(|i| impacts.get_mut(i)) {
+        imp.breaking = true;
+        if !imp.reasons.contains(&reason) {
+            imp.reasons.push(reason);
+        }
+    }
+}
+
+// ── typed declarations: detectors and loosening (TYPED.md section 7.1) ───
+
+/// `base` with the set's renames applied, so its rules carry the names of
+/// the new schema and a rename alone changes no effective rule. A rename of
+/// something the set itself creates fails here and is skipped: what it
+/// renames had no rules before.
+fn renamed_base<'s>(base: &'s Schema, set: &SchemaChangeSet) -> Cow<'s, Schema> {
+    let renames = set.changes.iter().filter(|c| {
+        matches!(
+            c,
+            SchemaChange::RenameObjectType { .. }
+                | SchemaChange::RenameProperty { .. }
+                | SchemaChange::RenameLinkType { .. }
+        )
+    });
+    let mut out: Option<Schema> = None;
+    for c in renames {
+        let s = out.get_or_insert_with(|| base.clone());
+        // A rename the base cannot take names something the set creates.
+        let _ = apply_one(s, c);
+    }
+    out.map_or(Cow::Borrowed(base), Cow::Owned)
+}
+
+/// The stored graph as the migration planned so far leaves it: deleted and
+/// retyped objects, values set or dropped, links deleted or moved.
+struct Projection<'p> {
+    fixes: &'p BTreeMap<Id, Fix>,
+    link_del: &'p BTreeSet<LinkKey>,
+    link_move: &'p BTreeMap<LinkKey, String>,
+}
+
+impl Projection<'_> {
+    /// `e`'s kind after the migration, or `None` when it deletes `e`.
+    fn kind<'s>(&'s self, e: &'s Entity) -> Option<&'s str> {
+        match self.fixes.get(&e.id) {
+            Some(f) if f.delete => None,
+            Some(f) => Some(f.retype.as_deref().unwrap_or(&e.kind)),
+            None => Some(&e.kind),
+        }
+    }
+
+    /// `e`'s value of `prop` after the migration, when it is not `null`.
+    fn value<'s>(&'s self, e: &'s Entity, prop: &str) -> Option<&'s Value> {
+        let v = match self.fixes.get(&e.id).and_then(|f| f.set.get(prop)) {
+            Some(v) => v,
+            None => e.props.get(prop)?,
+        };
+        (!v.is_null()).then_some(v)
+    }
+
+    /// The properties `e` holds a value of after the migration.
+    fn props<'s>(&'s self, e: &'s Entity) -> Vec<&'s str> {
+        let set = self.fixes.get(&e.id).map(|f| &f.set);
+        let kept = e.props.iter().filter(|(k, _)| set.is_none_or(|s| !s.contains_key(*k)));
+        kept.chain(set.into_iter().flatten()).filter(|(_, v)| !v.is_null()).map(|(k, _)| k.as_str()).collect()
+    }
+
+    /// `l`'s relation after the migration, or `None` when it goes.
+    fn rel<'s>(&'s self, l: &'s crate::model::Link) -> Option<&'s str> {
+        let gone = |id: &str| self.fixes.get(id).is_some_and(|f| f.delete);
+        if gone(&l.from) || gone(&l.to) {
+            return None;
+        }
+        if self.link_del.is_empty() && self.link_move.is_empty() {
+            return Some(&l.rel);
+        }
+        let key = link_key(l);
+        if self.link_del.contains(&key) {
+            return None;
+        }
+        Some(self.link_move.get(&key).map_or(l.rel.as_str(), String::as_str))
+    }
+}
+
+/// What resolves a [`TypedIssue`] besides an acknowledgement of its check.
+enum Remedy<'g> {
+    /// `drop_values` of `property` (selecting `kind`) drops it from `ents`.
+    DropValues { kind: String, property: String, ents: Vec<&'g Entity> },
+    /// `delete_links` of `rel` (and `keep_latest`, when `keep_latest`)
+    /// deletes `links`.
+    DeleteLinks { rel: String, links: Vec<LinkKey>, keep_latest: bool },
+    /// Nothing in the migration: the data is fixed first, or acknowledged.
+    Nothing,
+}
+
+/// Stored data that a new or newly inherited enforced declaration breaks.
+struct TypedIssue<'g> {
+    /// The check an `acknowledge` names to accept it.
+    check: &'static str,
+    /// The change that alters the rule (none: the whole set).
+    change: Option<usize>,
+    /// Why it breaks, with the count.
+    reason: String,
+    /// The warning when it is acknowledged, with the accepted count.
+    kept: String,
+    /// What `needs_migration` suggests.
+    resolvers: &'static str,
+    remedy: Remedy<'g>,
+    sample: Vec<String>,
+}
+
+/// The planner state a [`TypedIssue`] is resolved into.
+struct Resolution<'r> {
+    impacts: &'r mut Vec<ChangeImpact>,
+    fixes: &'r mut BTreeMap<Id, Fix>,
+    link_del: &'r mut BTreeSet<LinkKey>,
+    warnings: &'r mut Vec<String>,
+    needs: &'r mut Vec<String>,
+    /// Indexes of the migrations that resolve something.
+    used: &'r mut HashSet<usize>,
+    samples: &'r mut Vec<IssueSample>,
+    breaking: &'r mut bool,
+}
+
+impl Resolution<'_> {
+    /// Run `detect` over the data as the migration planned so far leaves
+    /// it, then [resolve](Self::resolve) what it finds.
+    fn pass<'g>(
+        &mut self,
+        link_move: &BTreeMap<LinkKey, String>,
+        migs: &[Mig],
+        base: &Schema,
+        new: &Schema,
+        detect: impl FnOnce(&Projection<'_>) -> Vec<TypedIssue<'g>>,
+    ) {
+        let issues = detect(&Projection { fixes: &*self.fixes, link_del: &*self.link_del, link_move });
+        self.resolve(issues, migs, base, new);
+    }
+
+    /// Every issue breaks the plan and names its change. A matching
+    /// `drop_values`, `delete_links` or `keep_latest` joins the migration;
+    /// else an `acknowledge` with the issue's check (on its change or on the
+    /// set) keeps the data with a warning; else it needs a migration.
+    fn resolve(&mut self, issues: Vec<TypedIssue<'_>>, migs: &[Mig], base: &Schema, new: &Schema) {
+        for issue in issues {
+            *self.breaking = true;
+            add_reason(self.impacts.as_mut_slice(), issue.change, issue.reason.clone());
+            let resolver = migs.iter().position(|mg| match (&mg.m, &issue.remedy) {
+                (Migration::DropValues { kind: k, property: p }, Remedy::DropValues { kind, property, .. }) => {
+                    p.as_deref() == Some(property.as_str()) && kind_matches(base, new, kind, k.as_deref())
+                }
+                (Migration::DeleteLinks { rel: r }, Remedy::DeleteLinks { rel, .. })
+                | (Migration::KeepLatest { rel: r }, Remedy::DeleteLinks { rel, keep_latest: true, .. }) => {
+                    r.as_deref() == Some(rel.as_str())
+                }
+                _ => false,
+            });
+            match (resolver, &issue.remedy) {
+                (Some(i), Remedy::DropValues { property, ents, .. }) => {
+                    self.used.insert(i);
+                    for e in ents {
+                        self.fixes.entry(e.id.clone()).or_default().set.insert(property.clone(), Value::Null);
+                    }
+                }
+                (Some(i), Remedy::DeleteLinks { links, .. }) => {
+                    self.used.insert(i);
+                    self.link_del.extend(links.iter().cloned());
+                }
+                _ if acknowledges(migs, issue.change, issue.check) => self.warnings.push(issue.kept),
+                _ => self.needs.push(format!("{}: {}", issue.reason, issue.resolvers)),
+            }
+            self.samples.push(IssueSample {
+                check: issue.check.into(),
+                change: issue.change,
+                reason: issue.reason,
+                sample: issue.sample,
+            });
+        }
+    }
+}
+
+/// Does the set acknowledge the issues of `check` attributed to `change`
+/// (an `acknowledge { check }` on that change, or on the whole set)?
+fn acknowledges(migs: &[Mig], change: Option<usize>, check: &str) -> bool {
+    migs.iter().any(|mg| {
+        matches!(&mg.m, Migration::Acknowledge { check: Some(c), .. } if c == check)
+            && (mg.change.is_none() || mg.change == change)
+    })
+}
+
+/// A property definition without the fields that do not judge values.
+fn value_rule(d: &PropertyDef) -> PropertyDef {
+    PropertyDef { description: String::new(), searchable: false, ..d.clone() }
+}
+
+/// Do two property maps judge values differently?
+fn rules_differ(a: &BTreeMap<String, PropertyDef>, b: &BTreeMap<String, PropertyDef>) -> bool {
+    a.len() != b.len() || a.iter().any(|(k, d)| b.get(k).is_none_or(|e| value_rule(d) != value_rule(e)))
+}
+
+/// Is a property of `kind` a timestamp in `schema` (unique tuples compare
+/// timestamps as instants)?
+fn is_timestamp(schema: &Schema, kind: &str, prop: &str) -> bool {
+    schema.prop_def(kind, prop).is_some_and(|d| d.ty == PropType::Timestamp)
+}
+
+/// What `old` to `new` loosens on one property (`owner` names it): a range
+/// bound dropped or widened, element types dropped.
+fn property_loosening(old: &PropertyDef, new: &PropertyDef, owner: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    match (old.min, new.min) {
+        (Some(a), None) => out.push(format!("drops min {a} of {owner}")),
+        (Some(a), Some(b)) if b < a => out.push(format!("lowers min of {owner} from {a} to {b}")),
+        _ => {}
+    }
+    match (old.max, new.max) {
+        (Some(a), None) => out.push(format!("drops max {a} of {owner}")),
+        (Some(a), Some(b)) if b > a => out.push(format!("raises max of {owner} from {a} to {b}")),
+        _ => {}
+    }
+    if let (Some(t), None) = (old.items, new.items) {
+        out.push(format!("drops items ({}) of {owner}", t.name()));
+    }
+    out
+}
+
+/// What one link-count bound loosens from `old` to `new`.
+fn card_loosening(field: &str, rel: &str, old: Option<Card>, new: Option<Card>) -> Option<String> {
+    let old = old?;
+    let Some(new) = new else { return Some(format!("drops {field} {old} of {rel}")) };
+    let looser = new.min < old.min || old.max.is_some_and(|m| new.max.is_none_or(|n| n > m));
+    looser.then(|| format!("loosens {field} of {rel} from {old} to {new}"))
+}
+
+/// The typed ontology's evolution detectors over one plan: `old` is the base
+/// schema with the set's renames ([`renamed_base`]), `new` the planned one.
+struct Evolution<'a, 'g> {
+    old: &'a Schema,
+    new: &'a Schema,
+    g: &'g Graph,
+    set: &'a SchemaChangeSet,
+    scopes: &'a [Scope],
+    can_read: &'a dyn Fn(&Entity) -> bool,
+    /// Stored kinds the set renames, with their names in the new schema.
+    renamed: HashMap<String, String>,
+}
+
+impl<'a, 'g> Evolution<'a, 'g> {
+    fn new(
+        old: &'a Schema,
+        new: &'a Schema,
+        g: &'g Graph,
+        set: &'a SchemaChangeSet,
+        scopes: &'a [Scope],
+        can_read: &'a dyn Fn(&Entity) -> bool,
+    ) -> Self {
+        let mut renamed: HashMap<String, String> = HashMap::new();
+        for c in &set.changes {
+            if let SchemaChange::RenameObjectType { from, to } = c {
+                let mut chained = false;
+                for cur in renamed.values_mut().filter(|cur| *cur == from) {
+                    *cur = to.clone();
+                    chained = true;
+                }
+                if !chained && !renamed.contains_key(from) {
+                    renamed.insert(from.clone(), to.clone());
+                }
+            }
+        }
+        Self { old, new, g, set, scopes, can_read, renamed }
+    }
+
+    /// The name stored kind `kind` has in `old`.
+    fn old_kind<'k>(&'k self, kind: &'k str) -> &'k str {
+        self.renamed.get(kind).map_or(kind, String::as_str)
+    }
+
+    /// The name stored links of the new relation `rel` carry.
+    fn stored_rel(&self, rel: &str) -> String {
+        let mut cur = rel.to_string();
+        for c in self.set.changes.iter().rev() {
+            if let SchemaChange::RenameLinkType { from, to } = c
+                && *to == cur
+            {
+                cur = from.clone();
+            }
+        }
+        cur
+    }
+
+    /// The `put_object_type` of `kind`, if the set has one.
+    fn put_of(&self, kind: &str) -> Option<usize> {
+        self.set.changes.iter().position(|c| matches!(c, SchemaChange::PutObjectType { name, .. } if name == kind))
+    }
+
+    /// The change that alters the rules of `kind`: a put of it, of a type
+    /// above it or of an interface it implements (in the new schema), else
+    /// the first change whose scope holds it, else one whose `retype`
+    /// migration moves objects into it.
+    fn kind_change(&self, kind: &str) -> Option<usize> {
+        let chain = self.new.type_chain(kind);
+        let above: BTreeSet<&str> = chain
+            .iter()
+            .map(|t| t.name.as_str())
+            .chain(chain.iter().flat_map(|t| t.implements.iter().map(String::as_str)))
+            .collect();
+        self.set
+            .changes
+            .iter()
+            .position(|c| match c {
+                SchemaChange::PutObjectType { name, .. } | SchemaChange::PutInterface { name, .. } => {
+                    above.contains(name.as_str())
+                }
+                _ => false,
+            })
+            .or_else(|| self.scopes.iter().position(|s| s.kinds.contains(kind)))
+            .or_else(|| {
+                self.set.changes.iter().position(|c| {
+                    c.migrations().iter().any(|m| matches!(m, Migration::Retype { to, .. } if to == kind))
+                })
+            })
+    }
+
+    /// The change that alters link type `rel`.
+    fn rel_change(&self, rel: &str) -> Option<usize> {
+        self.set
+            .changes
+            .iter()
+            .position(|c| match c {
+                SchemaChange::PutLinkType { name, .. } => name == rel,
+                SchemaChange::RenameLinkType { to, .. } => to == rel,
+                _ => false,
+            })
+            .or_else(|| self.scopes.iter().position(|s| s.rels.contains(rel)))
+    }
+
+    /// The first objects of `ents` the planner may read, as ids.
+    fn entity_sample(&self, ents: &[&Entity]) -> Vec<String> {
+        let mut ids: Vec<&str> = ents.iter().filter(|e| (self.can_read)(e)).map(|e| e.id.as_str()).collect();
+        ids.sort_unstable();
+        ids.into_iter().take(ISSUE_SAMPLES).map(str::to_string).collect()
+    }
+
+    /// The first `links` whose ends the planner may read, as `from -rel-> to`.
+    fn link_sample(&self, links: &[&crate::model::Link]) -> Vec<String> {
+        let readable = |id: &str| self.g.get(id).is_some_and(|e| (self.can_read)(e));
+        let mut out: Vec<String> = links
+            .iter()
+            .filter(|l| readable(&l.from) && readable(&l.to))
+            .map(|l| format!("{} -{}-> {}", l.from, l.rel, l.to))
+            .collect();
+        out.sort_unstable();
+        out.truncate(ISSUE_SAMPLES);
+        out
+    }
+
+    /// Stored objects a retype migration moves to a kind other than their
+    /// own: their rules change with their kind.
+    fn moved_kinds(&self, view: &Projection<'_>) -> BTreeSet<&'g str> {
+        view.fixes
+            .iter()
+            .filter(|(_, f)| !f.delete && f.retype.is_some())
+            .filter_map(|(id, f)| self.g.get(id).filter(|e| f.retype.as_deref() != Some(self.old_kind(&e.kind))))
+            .map(|e| e.kind.as_str())
+            .collect()
+    }
+
+    /// Stored objects of the stored kinds `wanted` accepts (under their old
+    /// name), and of the kinds in `moved`.
+    fn stored_of(&self, wanted: impl Fn(&str) -> bool, moved: &BTreeSet<&str>) -> Vec<&'g Entity> {
+        let kinds: Vec<&'g String> =
+            self.g.kinds().map(|(k, _)| k).filter(|k| wanted(self.old_kind(k)) || moved.contains(k.as_str())).collect();
+        kinds.into_iter().flat_map(|k| self.g.of_kind(k)).collect()
+    }
+
+    /// `closed` turned on (section 4.4): objects of a kind that is closed now
+    /// and was not (or that a retype moves into a closed kind) holding
+    /// properties the kind does not declare, `visibility` and `acl` aside;
+    /// one issue per (kind, property). A property the new schema removes is
+    /// left to its own issue (`removed`).
+    fn closed_issues(&self, view: &Projection<'_>, removed: &dyn Fn(&str, &str) -> bool) -> Vec<TypedIssue<'g>> {
+        let newly: BTreeSet<&str> = self
+            .new
+            .object_types
+            .keys()
+            .map(String::as_str)
+            .filter(|k| self.new.is_closed(k) && !self.old.is_closed(k))
+            .collect();
+        let moved = self.moved_kinds(view);
+        if newly.is_empty() && moved.is_empty() {
+            return Vec::new();
+        }
+        let mut found: BTreeMap<(String, String), Vec<&'g Entity>> = BTreeMap::new();
+        for e in self.stored_of(|k| newly.contains(k), &moved) {
+            let Some(kind) = view.kind(e) else { continue };
+            let was = self.old_kind(&e.kind);
+            let was_closed = self.old.is_closed(was);
+            if !self.new.is_closed(kind) || (kind == was && was_closed) {
+                continue;
+            }
+            for prop in view.props(e) {
+                let undeclared = !ROW_ACCESS_PROPS.contains(&prop) && self.new.prop_def(kind, prop).is_none();
+                let before = was_closed && self.old.prop_def(was, prop).is_none();
+                if undeclared && !before && !removed(&e.kind, prop) {
+                    found.entry((kind.to_string(), prop.to_string())).or_default().push(e);
+                }
+            }
+        }
+        found
+            .into_iter()
+            .map(|((kind, prop), ents)| {
+                let n = ents.len();
+                TypedIssue {
+                    check: "undeclared_property",
+                    change: self.kind_change(&kind),
+                    reason: format!("{n} {kind} entities hold {prop}, which closed {kind} does not declare"),
+                    kept: format!("{n} {kind} entities keep undeclared {prop} (acknowledged undeclared_property)"),
+                    resolvers: "add drop_values or acknowledge with check undeclared_property",
+                    sample: self.entity_sample(&ents),
+                    remedy: Remedy::DropValues { kind, property: prop, ents },
+                }
+            })
+            .collect()
+    }
+
+    /// Link properties added or changed, or a link type closed (section
+    /// 4.5): stored links whose properties the new link type refuses and the
+    /// old one accepted.
+    fn link_property_issues(&self, view: &Projection<'_>) -> Vec<TypedIssue<'g>> {
+        let changed: HashMap<&str, (&LinkType, Option<&LinkType>)> = self
+            .new
+            .link_types
+            .values()
+            .filter_map(|lt| {
+                let old = self.old.link_types.get(&lt.name);
+                let differs = match old {
+                    Some(o) => rules_differ(&o.properties, &lt.properties) || (lt.closed && !o.closed),
+                    None => !lt.properties.is_empty() || lt.closed,
+                };
+                differs.then_some((lt.name.as_str(), (lt, old)))
+            })
+            .collect();
+        if changed.is_empty() {
+            return Vec::new();
+        }
+        let mut found: BTreeMap<&str, Vec<&'g crate::model::Link>> = BTreeMap::new();
+        for l in self.g.links() {
+            let Some(rel) = view.rel(l) else { continue };
+            let Some(&(lt, old)) = changed.get(rel) else { continue };
+            let fits = |t: &LinkType| t.check_props(&l.props).is_ok();
+            if !fits(lt) && old.is_none_or(fits) {
+                found.entry(rel).or_default().push(l);
+            }
+        }
+        found
+            .into_iter()
+            .map(|(rel, links)| {
+                let n = links.len();
+                TypedIssue {
+                    check: "link_properties",
+                    change: self.rel_change(rel),
+                    reason: format!("{n} {rel} links hold properties that link type {rel} does not accept"),
+                    kept: format!("{n} {rel} links keep properties that do not fit (acknowledged link_properties)"),
+                    resolvers: "add delete_links or acknowledge with check link_properties",
+                    sample: self.link_sample(&links),
+                    remedy: Remedy::DeleteLinks {
+                        rel: rel.to_string(),
+                        links: links.iter().map(|l| link_key(l)).collect(),
+                        keep_latest: false,
+                    },
+                }
+            })
+            .collect()
+    }
+
+    /// `card` or `inverse_card` added or tightened (section 4.5): objects
+    /// above a new or lower maximum (`maximum`), or below a new or higher
+    /// minimum, or newly held to one because their kind is now an allowed
+    /// end. An object already past the old bound in the same direction
+    /// is not this change's business. Counts are over the links the
+    /// migration leaves.
+    fn card_issues(&self, view: &Projection<'_>, maximum: bool) -> Vec<TypedIssue<'g>> {
+        let mut out = Vec::new();
+        for lt in self.new.link_types.values() {
+            let bounds = link_bounds(lt);
+            if bounds.is_empty() {
+                continue;
+            }
+            let old_lt = self.old.link_types.get(&lt.name);
+            let old_bounds = old_lt.map(link_bounds).unwrap_or_default();
+            let becomes_one =
+                lt.cardinality == Cardinality::One && old_lt.is_none_or(|o| o.cardinality != Cardinality::One);
+            let mut links: Option<Vec<&'g crate::model::Link>> = None;
+            for (end, field, card) in bounds {
+                let old = old_bounds.iter().find(|(_, f, _)| *f == field).copied();
+                let old_allows = |kind: &str| old.zip(old_lt).is_some_and(|((e, _, _), o)| e.allows(self.old, o, kind));
+                let triggered = if maximum {
+                    // Becoming single-valued is its own issue (keep_latest).
+                    let one = becomes_one && field == "card" && !lt.symmetric;
+                    card.max.is_some_and(|m| old.is_none_or(|(_, _, o)| o.max.is_none_or(|om| m < om))) && !one
+                } else {
+                    card.min > 0
+                        && (old.is_none_or(|(_, _, o)| card.min > o.min)
+                            || self.new.object_types.keys().any(|k| end.allows(self.new, lt, k) && !old_allows(k)))
+                };
+                if !triggered {
+                    continue;
+                }
+                let links = links
+                    .get_or_insert_with(|| self.g.links().filter(|l| view.rel(l) == Some(lt.name.as_str())).collect());
+                let mut now: HashMap<&'g str, Vec<&'g crate::model::Link>> = HashMap::new();
+                for &l in links.iter() {
+                    for id in end.ends(&l.from, &l.to) {
+                        now.entry(id).or_default().push(l);
+                    }
+                }
+                let stored_rel = self.stored_rel(&lt.name);
+                // Stored links at `id` that the old bound counted.
+                let before = |id: &str| -> usize {
+                    let Some((e, _, _)) = old else { return 0 };
+                    let n = |edges: &[(String, String)]| edges.iter().filter(|(r, _)| *r == stored_rel).count();
+                    match e {
+                        LinkEnd::Source => n(self.g.out_edges(id)),
+                        LinkEnd::Target => n(self.g.in_edges(id)),
+                        LinkEnd::Either => n(self.g.out_edges(id)) + n(self.g.in_edges(id)),
+                    }
+                };
+                if maximum {
+                    let Some(max) = card.max else { continue };
+                    let max = max as usize;
+                    let was_over =
+                        |id: &str| old.is_some_and(|(_, _, o)| o.max.is_some_and(|om| before(id) > om as usize));
+                    let mut over: Vec<&'g Entity> = Vec::new();
+                    let mut extra: Vec<LinkKey> = Vec::new();
+                    for (id, mut ls) in now {
+                        if ls.len() <= max || was_over(id) {
+                            continue;
+                        }
+                        let Some(e) = self.g.get(id) else { continue };
+                        over.push(e);
+                        ls.sort_by_key(|l| std::cmp::Reverse(l.created_at));
+                        extra.extend(ls.into_iter().skip(max).map(link_key));
+                    }
+                    if over.is_empty() {
+                        continue;
+                    }
+                    over.sort_by(|a, b| a.id.cmp(&b.id));
+                    extra.sort();
+                    extra.dedup();
+                    let n = over.len();
+                    let rel = &lt.name;
+                    let has = card_words(end);
+                    out.push(TypedIssue {
+                        check: "card",
+                        change: self.rel_change(rel),
+                        reason: format!("{n} entities {has} more than {max} {rel} links ({field} {card})"),
+                        kept: format!("{n} entities keep more than {max} {rel} links (acknowledged card)"),
+                        resolvers: "add keep_latest, delete_links or acknowledge with check card",
+                        sample: self.entity_sample(&over),
+                        remedy: Remedy::DeleteLinks { rel: rel.clone(), links: extra, keep_latest: true },
+                    });
+                } else {
+                    let min = card.min as usize;
+                    let was_under = |kind: &str, id: &str| {
+                        old_allows(kind) && old.is_some_and(|(_, _, o)| before(id) < o.min as usize)
+                    };
+                    let newly_allowed: Vec<&str> = self
+                        .new
+                        .object_types
+                        .keys()
+                        .map(String::as_str)
+                        .filter(|k| end.allows(self.new, lt, k) && !old_allows(k))
+                        .collect();
+                    let moved = self.moved_kinds(view);
+                    let mut under: Vec<&'g Entity> = Vec::new();
+                    for e in self.stored_of(|k| end.allows(self.new, lt, k), &moved) {
+                        let Some(kind) = view.kind(e) else { continue };
+                        if !end.allows(self.new, lt, kind) {
+                            continue;
+                        }
+                        let n = now.get(e.id.as_str()).map_or(0, Vec::len);
+                        if n < min && !was_under(self.old_kind(&e.kind), &e.id) {
+                            under.push(e);
+                        }
+                    }
+                    if under.is_empty() {
+                        continue;
+                    }
+                    let n = under.len();
+                    let rel = &lt.name;
+                    let has = card_words(end);
+                    let change =
+                        self.rel_change(rel).or_else(|| newly_allowed.iter().find_map(|k| self.kind_change(k)));
+                    out.push(TypedIssue {
+                        check: "card",
+                        change,
+                        reason: format!("{n} entities {has} fewer than {min} {rel} links ({field} {card})"),
+                        kept: format!("{n} entities keep fewer than {min} {rel} links (acknowledged card)"),
+                        resolvers: "fix the data first, or add acknowledge with check card",
+                        sample: self.entity_sample(&under),
+                        remedy: Remedy::Nothing,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// A unique tuple added or its scope widened (section 4.3), or objects a
+    /// retype moves into its scope: objects of the same workspace that share
+    /// it. A group whose objects all shared the tuple under the old rule
+    /// was not made by this change and is left alone.
+    fn unique_issues(&self, view: &Projection<'_>) -> Vec<TypedIssue<'g>> {
+        let moved = self.moved_kinds(view);
+        let landed: BTreeSet<&str> = view
+            .fixes
+            .iter()
+            .filter(|(_, f)| !f.delete)
+            .filter_map(|(id, f)| Some((self.g.get(id)?, f.retype.as_deref()?)))
+            .filter(|(e, to)| *to != self.old_kind(&e.kind))
+            .map(|(_, to)| to)
+            .collect();
+        let mut out = Vec::new();
+        for ty in self.new.object_types.values().filter(|t| !t.unique.is_empty()) {
+            let scope: BTreeSet<String> = self.new.concrete_kinds(&ty.name).into_iter().collect();
+            for members in ty.unique.iter().filter(|m| !m.is_empty()) {
+                let old_scope: BTreeSet<String> = self
+                    .old
+                    .object_types
+                    .get(&ty.name)
+                    .filter(|o| o.unique.contains(members))
+                    .map(|_| self.old.concrete_kinds(&ty.name).into_iter().collect())
+                    .unwrap_or_default();
+                let gained: Vec<&String> = scope.iter().filter(|k| !old_scope.contains(*k)).collect();
+                if gained.is_empty() && !landed.iter().any(|k| scope.contains(*k)) {
+                    continue;
+                }
+                let key_now = |e: &Entity, kind: &str| -> Option<Vec<String>> {
+                    members
+                        .iter()
+                        .map(|m| view.value(e, m).map(|v| unique_text(v, is_timestamp(self.new, kind, m)).into_owned()))
+                        .collect()
+                };
+                let key_before = |e: &Entity| -> Option<Vec<String>> {
+                    let kind = self.old_kind(&e.kind);
+                    let fix = view.fixes.get(&e.id);
+                    members
+                        .iter()
+                        .map(|m| {
+                            let stored = fix.and_then(|f| f.moved.get(m)).unwrap_or(m);
+                            let v = e.props.get(stored).filter(|v| !v.is_null())?;
+                            Some(unique_text(v, is_timestamp(self.old, kind, m)).into_owned())
+                        })
+                        .collect()
+                };
+                let mut groups: BTreeMap<(&str, Vec<String>), Vec<&'g Entity>> = BTreeMap::new();
+                for e in self.stored_of(|k| scope.contains(k), &moved) {
+                    let Some(kind) = view.kind(e).filter(|k| scope.contains(*k)) else { continue };
+                    if let Some(key) = key_now(e, kind) {
+                        groups.entry((e.workspace.as_str(), key)).or_default().push(e);
+                    }
+                }
+                let mut sharing: Vec<&'g Entity> = Vec::new();
+                let mut count = 0;
+                for (_, group) in groups.into_iter().filter(|(_, members)| members.len() > 1) {
+                    let first = key_before(group[0]);
+                    let before = first.is_some()
+                        && group.iter().all(|e| old_scope.contains(self.old_kind(&e.kind)) && key_before(e) == first);
+                    if !before {
+                        count += 1;
+                        sharing.extend(group);
+                    }
+                }
+                if sharing.is_empty() {
+                    continue;
+                }
+                let n = sharing.len();
+                let (name, tuple) = (&ty.name, members.join(", "));
+                let change = self
+                    .put_of(name)
+                    .or_else(|| gained.iter().find_map(|k| self.kind_change(k)))
+                    .or_else(|| landed.iter().filter(|k| scope.contains(**k)).find_map(|k| self.kind_change(k)))
+                    .or_else(|| self.kind_change(name));
+                let groups = if count == 1 { "1 group".to_string() } else { format!("{count} groups") };
+                out.push(TypedIssue {
+                    check: "unique_conflict",
+                    change,
+                    reason: format!("{n} entities share unique ({tuple}) of {name} in their workspace ({groups})"),
+                    kept: format!(
+                        "{n} entities keep sharing unique ({tuple}) of {name} (acknowledged unique_conflict)"
+                    ),
+                    resolvers: "fix the data first, or add acknowledge with check unique_conflict",
+                    sample: self.entity_sample(&sharing),
+                    remedy: Remedy::Nothing,
+                });
+            }
+        }
+        out
+    }
+
+    /// What the set removes or loosens among the enforced declarations,
+    /// each with the change it belongs to and, for a unique tuple a deleted
+    /// property takes with it, a warning: unique tuples dropped, closed
+    /// types and link types opened, bounds dropped or loosened, link
+    /// properties dropped, ranges widened and element types dropped.
+    fn loosening(&self) -> Vec<(usize, String, Option<String>)> {
+        let mut out: Vec<(Option<usize>, String, Option<String>)> = Vec::new();
+        for (name, ty) in &self.new.object_types {
+            let Some(old) = self.old.object_types.get(name) else { continue };
+            for tuple in old.unique.iter().filter(|t| !ty.unique.contains(t)) {
+                let text = format!("unique ({}) of {name}", tuple.join(", "));
+                let deleted = self.set.changes.iter().enumerate().find_map(|(i, c)| match c {
+                    SchemaChange::DeleteProperty { object_type, name: p, .. }
+                        if tuple.contains(p) && self.old.kind_is(name, object_type) =>
+                    {
+                        Some((i, format!("delete_property {object_type}.{p} drops {text}")))
+                    }
+                    _ => None,
+                });
+                match deleted {
+                    Some((i, warning)) => out.push((Some(i), format!("drops {text}"), Some(warning))),
+                    None => {
+                        out.push((self.put_of(name).or_else(|| self.kind_change(name)), format!("drops {text}"), None))
+                    }
+                }
+            }
+            if self.old.is_closed(name) && !self.new.is_closed(name) {
+                out.push((self.kind_change(name), format!("opens closed type {name}"), None));
+            }
+            for (p, def) in &ty.properties {
+                let Some(before) = old.properties.get(p) else { continue };
+                let at = self
+                    .set
+                    .changes
+                    .iter()
+                    .position(|c| {
+                        matches!(c, SchemaChange::PutProperty { object_type, name: n, .. } if object_type == name && n == p)
+                    })
+                    .or_else(|| self.kind_change(name));
+                for reason in property_loosening(before, def, &format!("{name}.{p}")) {
+                    out.push((at, reason, None));
+                }
+            }
+        }
+        for (name, iface) in &self.new.interfaces {
+            let Some(old) = self.old.interfaces.get(name) else { continue };
+            let at = self
+                .set
+                .changes
+                .iter()
+                .position(|c| matches!(c, SchemaChange::PutInterface { name: n, .. } if n == name));
+            for (p, def) in &iface.properties {
+                if let Some(before) = old.properties.get(p) {
+                    for reason in property_loosening(before, def, &format!("interface {name}.{p}")) {
+                        out.push((at, reason, None));
+                    }
+                }
+            }
+        }
+        for (name, lt) in &self.new.link_types {
+            let Some(old) = self.old.link_types.get(name) else { continue };
+            let at = self.rel_change(name);
+            if old.closed && !lt.closed {
+                out.push((at, format!("opens closed link type {name}"), None));
+            }
+            for (field, before, after) in
+                [("card", old.card, lt.card), ("inverse_card", old.inverse_card, lt.inverse_card)]
+            {
+                out.extend(card_loosening(field, name, before, after).map(|r| (at, r, None)));
+            }
+            for (p, before) in &old.properties {
+                match lt.properties.get(p) {
+                    None => out.push((at, format!("drops link property {p} of {name}"), None)),
+                    Some(def) => {
+                        for reason in property_loosening(before, def, &format!("link {name}.{p}")) {
+                            out.push((at, reason, None));
+                        }
+                    }
+                }
+            }
+        }
+        // Every difference comes from some change; one the lookups miss is
+        // still shown, on the first change.
+        out.into_iter().map(|(at, reason, warning)| (at.unwrap_or(0), reason, warning)).collect()
+    }
+}
+
+/// How a card reason words an object's links at `end`: "have", "are the
+/// target of" or "take part in" (followed by "more than" or "fewer than").
+fn card_words(end: LinkEnd) -> &'static str {
+    match end {
+        LinkEnd::Source => "have",
+        LinkEnd::Target => "are the target of",
+        LinkEnd::Either => "take part in",
+    }
 }
 
 fn entity_issues(base: &Schema, new: &Schema, e: &Entity) -> Vec<Issue> {
@@ -2790,8 +3738,9 @@ fn summarize(base: &Schema, c: &SchemaChange) -> String {
 }
 
 /// Does `new` change what the stored links of a link type mean or allow
-/// (endpoints, cardinality, symmetry, inverse, backing)? Flags such as
-/// `transitive` or `dependency`, weights and labels leave the links alone.
+/// (endpoints, cardinality, symmetry, inverse, backing, link properties,
+/// `closed`, `card`, `inverse_card`)? Flags such as `transitive` or
+/// `dependency`, weights, labels and instructions leave the links alone.
 fn link_data_changes(old: &LinkType, new: &LinkType) -> bool {
     let set = |v: &[String]| v.iter().cloned().collect::<BTreeSet<String>>();
     set(&old.from) != set(&new.from)
@@ -2800,6 +3749,10 @@ fn link_data_changes(old: &LinkType, new: &LinkType) -> bool {
         || old.symmetric != new.symmetric
         || old.inverse != new.inverse
         || old.backing != new.backing
+        || old.properties != new.properties
+        || old.closed != new.closed
+        || old.card != new.card
+        || old.inverse_card != new.inverse_card
 }
 
 // ── likely renames ───────────────────────────────────────────────────────
@@ -3288,7 +4241,8 @@ pub fn data_consequences(
 ///
 /// * `high`: the change is breaking, a breaking effect has no migration, or
 ///   a lock is violated without override.
-/// * `medium`: a change deletes or renames a definition, a lock is
+/// * `medium`: a change deletes or renames a definition, removes or loosens
+///   an enforced declaration (docs/design/TYPED.md section 7.1), a lock is
 ///   overridden, a fact the current schema entails disappears, or the change
 ///   is not shown to be conservative (not conservative, skipped, or a run
 ///   stopped before its fixpoint).
@@ -3330,6 +4284,11 @@ pub fn assess_risk(plan: &SchemaPlan, set: &SchemaChangeSet) -> (Risk, Vec<Strin
         if op.starts_with("delete_") || op.starts_with("rename_") {
             medium.push(format!("removes or moves a definition: {op} {}", c.target()));
         }
+    }
+    // A change that is not breaking lists only what it loosens (a breaking
+    // one is named above with all its reasons).
+    for imp in plan.changes.iter().filter(|i| !i.breaking && !i.reasons.is_empty()) {
+        medium.push(format!("loosens enforced declarations: {} {} ({})", imp.op, imp.target, imp.reasons.join("; ")));
     }
     for f in plan.lint.iter().filter(|f| f.check == crate::lint::CLOSURE_CHANGED) {
         medium.push(format!("stops enabled {} until a person enables it again", f.target));
@@ -3673,9 +4632,9 @@ impl Ontology {
         let active = self.active_schema();
         let g = self.inner_graph_read();
         let revision = self.revision();
-        let mut planned = plan(&active.schema, active.version, &g, set, self.options().strict);
-        self.check_migration(&g, &mut planned, p);
         let can = |e: &Entity| policy::visible(p, e, &g);
+        let mut planned = plan(&active.schema, active.version, &g, set, self.options().strict, &can);
+        self.check_migration(&g, &mut planned, p);
         let job = match &planned.schema {
             Some(new) => {
                 let cached = self.cached_closure(p, &ReasonOptions::default(), revision, active.version);
@@ -3809,7 +4768,8 @@ impl Ontology {
         let early = self.consequences_now(&ctx.principal, &set);
         let (res, (info, plan)) = self.transact(&mctx, |o, g| {
             let active = o.active_schema();
-            let mut planned = plan(&active.schema, active.version, g, &set, o.options().strict);
+            let can = |e: &Entity| policy::visible(&ctx.principal, e, g);
+            let mut planned = plan(&active.schema, active.version, g, &set, o.options().strict, &can);
             o.check_migration(g, &mut planned, &ctx.principal);
             o.check_automations(&active.schema, &mut planned)?;
             planned.plan.consequences = match &early {
@@ -4233,5 +5193,42 @@ mod tests {
         assert!(link_data_changes(&old, &narrowed));
         let single = LinkType { cardinality: Cardinality::One, ..old.clone() };
         assert!(link_data_changes(&old, &single));
+    }
+
+    #[test]
+    fn typed_link_declarations_touch_links_and_instructions_do_not() {
+        let old = LinkType { from: vec!["a".into()], ..Default::default() };
+        let bounded = LinkType { card: Some(Card { min: 0, max: Some(1) }), ..old.clone() };
+        let closed = LinkType { closed: true, ..old.clone() };
+        let typed = LinkType { properties: BTreeMap::from([("since".into(), PropertyDef::default())]), ..old.clone() };
+        for changed in [&bounded, &closed, &typed] {
+            assert!(link_data_changes(&old, changed), "{changed:?}");
+        }
+        let guided = LinkType { instruction: "Link the owner.".into(), ..old.clone() };
+        assert!(!link_data_changes(&old, &guided));
+    }
+
+    #[test]
+    fn loosened_property_rules_are_named() {
+        let old = PropertyDef { min: Some(0.0), max: Some(150.0), items: Some(PropType::Int), ..Default::default() };
+        let wider = PropertyDef { min: Some(-1.5), ..Default::default() };
+        assert_eq!(
+            property_loosening(&old, &wider, "person.age"),
+            [
+                "lowers min of person.age from 0 to -1.5",
+                "drops max 150 of person.age",
+                "drops items (int) of person.age"
+            ]
+        );
+        let narrower = PropertyDef { min: Some(1.0), max: Some(100.0), ..old.clone() };
+        assert!(property_loosening(&old, &narrower, "person.age").is_empty());
+        let card = |min, max| Some(Card { min, max });
+        assert_eq!(card_loosening("card", "owns", card(1, Some(2)), None).as_deref(), Some("drops card 1..2 of owns"));
+        assert_eq!(
+            card_loosening("card", "owns", card(1, Some(2)), card(1, None)).as_deref(),
+            Some("loosens card of owns from 1..2 to 1..")
+        );
+        assert_eq!(card_loosening("card", "owns", card(0, Some(2)), card(1, Some(2))), None, "tightened");
+        assert_eq!(card_loosening("card", "owns", None, card(0, Some(2))), None, "added");
     }
 }

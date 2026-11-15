@@ -26,6 +26,9 @@ use crate::{Error, Result};
 
 #[path = "engine_judge.rs"]
 mod judge;
+// The schema planner judges stored data by the same bounds and tuple values
+// as the commit-end judge (docs/design/TYPED.md section 7.1).
+pub(crate) use judge::{End as LinkEnd, bounds as link_bounds, canonical as unique_text};
 #[path = "engine_sync.rs"]
 mod sync;
 pub use sync::SyncReport;

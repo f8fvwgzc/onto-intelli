@@ -174,6 +174,7 @@ Every plan computed by the engine also carries semantic fields
 | `locked_violations` | `[{section, name, change, touch, reason, renamed_to?, lock_reason, locked_by, overridden}]` |
 | `likely_renames` | `[{section, from, to, score, evidence}]`: a delete and a put in one section that look like one rename |
 | `shapes` | `{before, after, new_results, resolved, samples, complete, skipped?, means}`: the shape report's verdict and results under each schema |
+| `issue_samples` | `[{check, change?, reason, sample}]`: per issue of a new enforced declaration (below), the first ids or links (`from -rel-> to`, at most 10) the planner may read; a stored plan (a proposal) holds none, and each reader of it sees their own |
 
 `verdict` is `conservative`, `not_conservative` or `undetermined`. Plans
 stored before these fields existed still load; their missing fields are
@@ -193,9 +194,34 @@ valid:
 - links no longer fit the new `from`/`to` kinds;
 - a relation becomes single-valued while sources hold several links;
 - an inverse name that callers use is renamed;
-- the symmetry of a relation in use changes.
+- the symmetry of a relation in use changes;
+- a new or newly inherited enforced declaration that stored data breaks
+  (below).
 
 Renames are breaking for callers, but they migrate their own data.
+
+The enforced declarations are checked against stored data only where the
+change set alters the rule in effect, after `extends` and `implements`
+(a type that starts to extend a closed parent becomes closed; renames
+alone change no rule), and over the data as the migration leaves it.
+Objects a `retype` moves into another kind are checked against its rules
+too. Data that broke the old rule already is not the change's business.
+
+| Rule in effect | Stored data that breaks | Resolved by |
+|---|---|---|
+| a `unique` tuple added, or its scope widened | objects of one workspace that share it | fixing the data first, or `acknowledge` with `check: "unique_conflict"` |
+| `closed` turned on | objects holding properties the type does not declare (`visibility`, `acl` aside), one issue per kind and property | `drop_values` of the property, or `check: "undeclared_property"` |
+| link `properties` added or changed, link `closed` turned on | links whose properties do not fit | `delete_links`, or `check: "link_properties"` |
+| `card` or `inverse_card` added or tightened, or a kind newly an allowed end | objects above the maximum, or below the minimum | above: `keep_latest` or `delete_links`; either: `check: "card"` |
+
+An acknowledged issue stays in the data, the plan warns with its count, and
+the rule binds new writes. Removing or loosening an enforced declaration
+breaks nothing, but the change's reasons name it ("drops unique (email) of
+person", "opens closed type vendor", "loosens card of owns from 0..2 to
+0..5", "lowers min of person.age from 0 to -5") and the plan's risk is at
+least `medium`. `rename_property` renames the property in the `unique`
+tuples of its type and of the subtypes that inherit it; `delete_property`
+drops the tuples that name it, with a warning.
 
 Each break must be resolved by a **migration**, given on the change or for
 the whole set (`"migrations": [...]`). Selectors you leave out (`kind`,
@@ -208,11 +234,12 @@ the whole set (`"migrations": [...]`). Selectors you leave out (`kind`,
 | `{ "action": "map_states", "map": { "triaged": "open" }, "default": "open" }` | removed states |
 | `{ "action": "set_default", "property": "tier", "value": 1 }` | values that no longer fit; also fills a newly required property |
 | `{ "action": "convert" }` | values coerced to the new type (`"3"` becomes 3, scalar becomes list); values it can't convert are dropped and reported |
-| `{ "action": "drop_values" }` | values that no longer fit, or all values of a removed property |
-| `{ "action": "delete_links" }` | links of a removed relation, links that no longer fit, extra links of a now single-valued relation |
+| `{ "action": "drop_values" }` | values that no longer fit, all values of a removed property, or values a newly closed type does not declare |
+| `{ "action": "delete_links" }` | links of a removed relation, links (or link properties) that no longer fit, extra links of a now single-valued relation or beyond a new `card`/`inverse_card` maximum |
 | `{ "action": "move_links", "to": "relates_to" }` | links of a removed relation |
-| `{ "action": "keep_latest" }` | a relation that becomes single-valued: keeps each source's newest link |
+| `{ "action": "keep_latest" }` | a relation that becomes single-valued: keeps each source's newest link; above a new `card` or `inverse_card` maximum, each object's newest links up to it |
 | `{ "action": "acknowledge" }` | vocabulary-only breaks (a renamed inverse); in non-strict mode, keeping removed kinds, properties or relations as untyped data |
+| `{ "action": "acknowledge", "check": "unique_conflict" }` | stored data a new enforced declaration breaks, for that check only (`unique_conflict`, `undeclared_property`, `link_properties` or `card`); a bare `acknowledge` accepts none of it, and an unknown check is a plan error |
 
 The migration is staged against the new schema during the dry run, so
 validation errors show up in the plan. Applying commits the migration's entity

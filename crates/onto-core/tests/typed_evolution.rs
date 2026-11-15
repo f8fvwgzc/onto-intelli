@@ -1,0 +1,727 @@
+//! The typed ontology, stage 3: schema evolution (docs/design/TYPED.md
+//! section 7.1). The planner finds stored data that a new or newly inherited
+//! enforced declaration breaks (a unique tuple, `closed`, link properties,
+//! link-count bounds), resolves it with a migration or an `acknowledge`
+//! naming its check, names what a change removes or loosens, and keeps unique
+//! tuples in step with property renames and deletes.
+
+mod common;
+
+use serde_json::{Map, Value, json};
+
+use onto_core::action_types::Risk;
+use onto_core::live_schema::SchemaPlan;
+use onto_core::proposals::{NS_PROPOSALS, ProposalInput};
+use onto_core::{
+    ActionContext, EntityInput, EntityPatch, LinkInput, Mutation, Ontology, Principal, Schema, SchemaChangeSet,
+};
+
+fn admin() -> Principal {
+    Principal::admin("ada")
+}
+
+fn ctx() -> ActionContext {
+    ActionContext::new(admin(), "default")
+}
+
+fn set(v: Value) -> SchemaChangeSet {
+    serde_json::from_value(v).expect("change set")
+}
+
+fn world(toml: &str) -> Ontology {
+    Ontology::in_memory(Schema::from_toml(toml).expect("schema"))
+}
+
+fn object(props: Value) -> Map<String, Value> {
+    props.as_object().cloned().unwrap_or_default()
+}
+
+/// The stored definition of object type `name`, edited by `edit`, as a
+/// `put_object_type` change carrying `migrations`.
+fn put_type(o: &Ontology, name: &str, edit: Value, migrations: Value) -> Value {
+    let mut def = serde_json::to_value(&o.schema().object_types[name]).unwrap();
+    for (k, v) in object(edit) {
+        def[k] = v;
+    }
+    json!({ "op": "put_object_type", "name": name, "def": def, "migrations": migrations })
+}
+
+/// The stored definition of link type `name`, edited by `edit`, as a
+/// `put_link_type` change carrying `migrations`.
+fn put_link(o: &Ontology, name: &str, edit: Value, migrations: Value) -> Value {
+    let mut def = serde_json::to_value(&o.schema().link_types[name]).unwrap();
+    for (k, v) in object(edit) {
+        if v.is_null() {
+            def.as_object_mut().unwrap().remove(&k);
+        } else {
+            def[k] = v;
+        }
+    }
+    json!({ "op": "put_link_type", "name": name, "def": def, "migrations": migrations })
+}
+
+/// A plan of one change.
+fn plan_of(o: &Ontology, change: Value) -> SchemaPlan {
+    o.schema_plan(&admin(), &set(json!({ "changes": [change] }))).unwrap()
+}
+
+fn person(key: &str, email: &str) -> EntityInput {
+    EntityInput::new("person", key, key).prop("email", email)
+}
+
+fn link_with(from: &str, rel: &str, to: &str, props: Value) -> Mutation {
+    Mutation::Link(LinkInput { from: from.into(), rel: rel.into(), to: to.into(), props: object(props) })
+}
+
+/// The migrations that leave an issue of `check` unresolved: none, a bare
+/// `acknowledge`, and one that names another check.
+fn unresolving(check: &str) -> Vec<Value> {
+    let other = if check == "card" { "unique_conflict" } else { "card" };
+    vec![
+        json!([]),
+        json!([{ "action": "acknowledge", "note": "known" }]),
+        json!([{ "action": "acknowledge", "check": other }]),
+    ]
+}
+
+/// The plan of `change(migrations)` needs a migration for every set of
+/// [`unresolving`] migrations, and is applicable with `acknowledge { check }`
+/// (which it records as a warning containing `kept`).
+fn only_its_check_acknowledges(o: &Ontology, check: &str, kept: &str, change: impl Fn(Value) -> Value) {
+    for migrations in unresolving(check) {
+        let p = plan_of(o, change(migrations.clone()));
+        assert!(p.valid && !p.applicable(), "{migrations} must not resolve {check}: {p:?}");
+        assert!(p.needs_migration.iter().any(|n| n.contains(check)), "{:?}", p.needs_migration);
+    }
+    let p = plan_of(o, change(json!([{ "action": "acknowledge", "check": check }])));
+    assert!(p.applicable(), "{p:?}");
+    assert!(p.breaking, "an acknowledged issue is still a break");
+    assert!(p.warnings.iter().any(|w| w.contains(kept)), "{:?}", p.warnings);
+}
+
+// ── unique tuples ────────────────────────────────────────────────────────
+
+const PEOPLE: &str = r#"
+[object_types.person]
+properties.email = { type = "string" }
+properties.team = { type = "string" }
+"#;
+
+fn people_with_a_shared_email() -> Ontology {
+    let o = world(PEOPLE);
+    o.apply(
+        &ctx(),
+        vec![
+            Mutation::Upsert(person("a", "x@test")),
+            Mutation::Upsert(person("b", "x@test")),
+            Mutation::Upsert(person("c", "y@test")),
+        ],
+    )
+    .unwrap();
+    // The same email in another workspace shares nothing.
+    o.upsert(&ActionContext::new(admin(), "other"), person("d", "x@test")).unwrap();
+    o
+}
+
+#[test]
+fn a_new_unique_tuple_over_shared_values_needs_a_migration() {
+    let o = people_with_a_shared_email();
+    let unique = |migrations: Value| put_type(&o, "person", json!({ "unique": [["email"]] }), migrations);
+    let p = plan_of(&o, unique(json!([])));
+    let reason = "2 entities share unique (email) of person in their workspace (1 group)";
+    assert_eq!(
+        p.needs_migration,
+        [format!("{reason}: fix the data first, or add acknowledge with check unique_conflict")]
+    );
+    assert!(p.changes[0].breaking && p.changes[0].reasons.contains(&reason.to_string()), "{:?}", p.changes);
+    assert_eq!(p.issue_samples.len(), 1);
+    let sample = &p.issue_samples[0];
+    assert_eq!((sample.check.as_str(), sample.change), ("unique_conflict", Some(0)));
+    assert_eq!(sample.sample, ["person:a", "person:b"]);
+    only_its_check_acknowledges(&o, "unique_conflict", "2 entities keep sharing unique (email) of person", unique);
+    // An acknowledgement for the whole set accepts it too.
+    let whole = set(json!({ "changes": [unique(json!([]))],
+        "migrations": [{ "action": "acknowledge", "check": "unique_conflict" }] }));
+    assert!(o.schema_plan(&admin(), &whole).unwrap().applicable());
+    // Data fixed first needs nothing.
+    let fixed =
+        EntityPatch { id: "person:b".into(), props: object(json!({ "email": "z@test" })), ..Default::default() };
+    o.patch(&ctx(), fixed).unwrap();
+    let p = plan_of(&o, unique(json!([])));
+    assert!(p.applicable() && !p.breaking, "{p:?}");
+}
+
+#[test]
+fn issue_samples_name_only_what_the_planner_may_read_and_stay_out_of_proposals() {
+    let o = people_with_a_shared_email();
+    let hidden = person("boss", "x@test").prop("visibility", "restricted").prop("acl", json!(["person:boss"]));
+    o.upsert(&ctx(), hidden).unwrap();
+    let unique = set(json!({ "changes": [put_type(&o, "person", json!({ "unique": [["email"]] }), json!([]))] }));
+    let eve = Principal::member("eve", "default");
+    let p = o.schema_plan(&eve, &unique).unwrap();
+    assert!(p.issue_samples[0].reason.starts_with("3 entities share"), "{:?}", p.issue_samples);
+    assert_eq!(p.issue_samples[0].sample, ["person:a", "person:b"], "the count covers what eve may not read");
+    assert!(o.schema_plan(&admin(), &unique).unwrap().issue_samples[0].sample.contains(&"person:boss".to_string()));
+    let input =
+        ProposalInput { title: "Unique emails".into(), rationale: String::new(), change_set: unique, source: None };
+    let id = o.propose_schema(&ctx(), input).unwrap().proposal.id;
+    let stored = o.store().kv_get(NS_PROPOSALS, &id).unwrap().expect("the stored proposal");
+    assert!(stored["plan"].get("issue_samples").is_none(), "a stored plan names no objects: {}", stored["plan"]);
+    assert!(stored["plan"]["needs_migration"].as_array().is_some_and(|n| !n.is_empty()), "it keeps the counts");
+    // Each reader of the proposal sees the samples they may read.
+    let seen = |p: &Principal| o.get_proposal(p, &id).unwrap().proposal.plan.issue_samples[0].sample.clone();
+    assert_eq!(seen(&eve), ["person:a", "person:b"]);
+    assert!(seen(&admin()).contains(&"person:boss".to_string()));
+}
+
+#[test]
+fn an_acknowledged_tuple_binds_new_writes_and_keeps_the_old_pair() {
+    let o = people_with_a_shared_email();
+    let unique = put_type(
+        &o,
+        "person",
+        json!({ "unique": [["email"]] }),
+        json!([{ "action": "acknowledge", "check": "unique_conflict" }]),
+    );
+    o.schema_apply(&ctx(), set(json!({ "changes": [unique] }))).unwrap();
+    // A write that leaves the tuple alone is not judged by it (D3).
+    o.upsert(&ctx(), person("a", "x@test").prop("team", "core")).unwrap();
+    // A new object sharing it is refused...
+    let e = o.upsert(&ctx(), person("e", "x@test")).unwrap_err();
+    assert_eq!(e.check(), Some("unique_conflict"), "{e}");
+    // ...while the acknowledged pair stays.
+    for id in ["person:a", "person:b"] {
+        assert_eq!(o.get(&admin(), id).unwrap().props["email"], json!("x@test"));
+    }
+}
+
+const ACCOUNTS: &str = r#"
+[object_types.account]
+unique = [["email"]]
+properties.email = { type = "string" }
+
+[object_types.admin_account]
+properties.email = { type = "string" }
+properties.handle = { type = "string" }
+"#;
+
+#[test]
+fn a_type_that_starts_to_extend_a_unique_parent_joins_its_tuple() {
+    let o = world(ACCOUNTS);
+    o.upsert(&ctx(), EntityInput::new("account", "ada", "Ada").prop("email", "ada@test")).unwrap();
+    o.upsert(&ctx(), EntityInput::new("admin_account", "root", "Root").prop("email", "ada@test")).unwrap();
+    let extend = |migrations: Value| put_type(&o, "admin_account", json!({ "extends": "account" }), migrations);
+    let p = plan_of(&o, extend(json!([])));
+    assert_eq!(
+        p.needs_migration,
+        ["2 entities share unique (email) of account in their workspace (1 group): fix the data first, or add \
+          acknowledge with check unique_conflict"]
+    );
+    assert_eq!(p.issue_samples[0].change, Some(0), "attributed to the change that widens the scope");
+    only_its_check_acknowledges(&o, "unique_conflict", "keep sharing unique (email) of account", extend);
+}
+
+// ── closed ───────────────────────────────────────────────────────────────
+
+const VENDORS: &str = r#"
+[object_types.vendor]
+description = "Supplier."
+properties.name = { type = "string" }
+
+[object_types.asset]
+closed = true
+properties.tag = { type = "string" }
+
+[object_types.laptop]
+properties.tag = { type = "string" }
+properties.ram = { type = "int" }
+"#;
+
+fn vendors() -> Ontology {
+    let o = world(VENDORS);
+    o.apply(
+        &ctx(),
+        vec![
+            Mutation::Upsert(
+                EntityInput::new("vendor", "v1", "V1")
+                    .prop("name", "Acme")
+                    .prop("color", "red")
+                    .prop("visibility", "public"),
+            ),
+            Mutation::Upsert(EntityInput::new("vendor", "v2", "V2").prop("color", "blue").prop("size", 3)),
+            Mutation::Upsert(
+                EntityInput::new("laptop", "l1", "L1").prop("tag", "t1").prop("ram", 16).prop("color", "grey"),
+            ),
+        ],
+    )
+    .unwrap();
+    o
+}
+
+#[test]
+fn closing_a_type_over_undeclared_values_needs_a_migration() {
+    let o = vendors();
+    let close = |migrations: Value| put_type(&o, "vendor", json!({ "closed": true }), migrations);
+    let p = plan_of(&o, close(json!([])));
+    assert_eq!(
+        p.needs_migration,
+        [
+            "2 vendor entities hold color, which closed vendor does not declare: add drop_values or acknowledge \
+             with check undeclared_property",
+            "1 vendor entities hold size, which closed vendor does not declare: add drop_values or acknowledge \
+             with check undeclared_property",
+        ],
+        "one issue per property; visibility is always accepted"
+    );
+    only_its_check_acknowledges(&o, "undeclared_property", "2 vendor entities keep undeclared color", close);
+    // drop_values resolves each property it names.
+    let drop_color = close(json!([{ "action": "drop_values", "property": "color" }]));
+    assert_eq!(plan_of(&o, drop_color).needs_migration.len(), 1, "size still needs one");
+    let drop_both = close(json!([
+        { "action": "drop_values", "property": "color" },
+        { "action": "drop_values", "property": "size" } ]));
+    let p = plan_of(&o, drop_both.clone());
+    assert!(p.applicable(), "{p:?}");
+    assert_eq!(p.migration.entities_updated, 2);
+    o.schema_apply(&ctx(), set(json!({ "changes": [drop_both] }))).unwrap();
+    let v1 = o.get(&admin(), "vendor:v1").unwrap();
+    assert_eq!((v1.props.get("color"), v1.props.get("visibility")), (None, Some(&json!("public"))));
+    assert_eq!(o.get(&admin(), "vendor:v2").unwrap().props.get("size"), None);
+}
+
+#[test]
+fn an_unchanged_rule_never_triggers_a_detector() {
+    let o = vendors();
+    let close = put_type(
+        &o,
+        "vendor",
+        json!({ "closed": true }),
+        json!([{ "action": "acknowledge", "check": "undeclared_property" }]),
+    );
+    o.schema_apply(&ctx(), set(json!({ "changes": [close] }))).unwrap();
+    // The acknowledged values stay; editing the closed type again is no break.
+    let described = put_type(&o, "vendor", json!({ "description": "A supplier we buy from." }), json!([]));
+    let p = plan_of(&o, described);
+    assert!(p.applicable() && !p.breaking && p.issue_samples.is_empty(), "{p:?}");
+    // Nor is a unique tuple whose rule stays as it was.
+    let o = people_with_a_shared_email();
+    let ack = json!([{ "action": "acknowledge", "check": "unique_conflict" }]);
+    o.schema_apply(&ctx(), set(json!({ "changes": [put_type(&o, "person", json!({ "unique": [["email"]] }), ack)] })))
+        .unwrap();
+    let p = plan_of(&o, put_type(&o, "person", json!({ "description": "Someone." }), json!([])));
+    assert!(p.applicable() && !p.breaking, "{p:?}");
+}
+
+#[test]
+fn a_type_that_starts_to_extend_a_closed_parent_becomes_closed() {
+    let o = vendors();
+    let extend = |migrations: Value| put_type(&o, "laptop", json!({ "extends": "asset" }), migrations);
+    let p = plan_of(&o, extend(json!([])));
+    assert_eq!(
+        p.needs_migration,
+        ["1 laptop entities hold color, which closed laptop does not declare: add drop_values or acknowledge with \
+          check undeclared_property"],
+        "ram and tag are declared"
+    );
+    only_its_check_acknowledges(&o, "undeclared_property", "1 laptop entities keep undeclared color", extend);
+}
+
+// ── link properties ──────────────────────────────────────────────────────
+
+const OWNERSHIP: &str = r#"
+[object_types.person]
+[object_types.project]
+[object_types.ticket]
+[object_types.doc]
+
+[interfaces.reviewable]
+
+[link_types.owns]
+from = ["person"]
+to = ["project"]
+
+[link_types.belongs_to]
+from = ["ticket"]
+to = ["project"]
+
+[link_types.reviewed_by]
+from = ["reviewable"]
+to = ["person"]
+card = "1.."
+"#;
+
+fn ownership() -> Ontology {
+    let o = world(OWNERSHIP);
+    let new = |kind: &str, key: &str| Mutation::Upsert(EntityInput::new(kind, key, key));
+    o.apply(
+        &ctx(),
+        vec![
+            new("person", "a"),
+            new("person", "b"),
+            new("project", "p1"),
+            new("project", "p2"),
+            new("project", "p3"),
+            new("ticket", "t1"),
+            new("ticket", "t2"),
+            new("doc", "d1"),
+        ],
+    )
+    .unwrap();
+    o.apply(
+        &ctx(),
+        vec![
+            link_with("person:a", "owns", "project:p1", json!({ "since": "yesterday" })),
+            link_with("person:a", "owns", "project:p2", json!({ "since": "2026-01-02" })),
+            link_with("person:a", "owns", "project:p3", json!({ "note": "kept" })),
+            link_with("person:b", "owns", "project:p1", json!({})),
+            link_with("ticket:t1", "belongs_to", "project:p1", json!({})),
+        ],
+    )
+    .unwrap();
+    o
+}
+
+fn owned_by(o: &Ontology, id: &str) -> usize {
+    o.neighbors(&admin(), id, Some("owns")).unwrap().len()
+}
+
+#[test]
+fn link_properties_that_no_longer_fit_need_a_migration() {
+    let o = ownership();
+    let typed =
+        |migrations: Value| put_link(&o, "owns", json!({ "properties": { "since": { "type": "date" } } }), migrations);
+    let p = plan_of(&o, typed(json!([])));
+    assert_eq!(
+        p.needs_migration,
+        ["1 owns links hold properties that link type owns does not accept: add delete_links or acknowledge with \
+          check link_properties"]
+    );
+    assert_eq!(p.issue_samples[0].sample, ["person:a -owns-> project:p1"]);
+    only_its_check_acknowledges(&o, "link_properties", "1 owns links keep properties that do not fit", typed);
+    let deleted = typed(json!([{ "action": "delete_links" }]));
+    assert!(plan_of(&o, deleted.clone()).applicable());
+    o.schema_apply(&ctx(), set(json!({ "changes": [deleted] }))).unwrap();
+    assert_eq!(owned_by(&o, "person:a"), 2, "only the link that does not fit goes");
+}
+
+#[test]
+fn closing_a_link_type_over_undeclared_link_properties_needs_a_migration() {
+    let o = ownership();
+    let closed = |migrations: Value| {
+        put_link(&o, "owns", json!({ "closed": true, "properties": { "since": { "type": "string" } } }), migrations)
+    };
+    let p = plan_of(&o, closed(json!([])));
+    assert_eq!(p.issue_samples[0].sample, ["person:a -owns-> project:p3"], "note is not declared");
+    only_its_check_acknowledges(&o, "link_properties", "1 owns links keep", closed);
+}
+
+// ── card and inverse_card ────────────────────────────────────────────────
+
+#[test]
+fn a_new_card_maximum_needs_keep_latest_delete_links_or_an_acknowledgement() {
+    let o = ownership();
+    let bounded = |migrations: Value| put_link(&o, "owns", json!({ "card": "0..2" }), migrations);
+    let p = plan_of(&o, bounded(json!([])));
+    assert_eq!(
+        p.needs_migration,
+        ["1 entities have more than 2 owns links (card 0..2): add keep_latest, delete_links or acknowledge with \
+          check card"]
+    );
+    assert_eq!(p.issue_samples[0].sample, ["person:a"]);
+    only_its_check_acknowledges(&o, "card", "1 entities keep more than 2 owns links", bounded);
+    let deleted = plan_of(&o, bounded(json!([{ "action": "delete_links" }])));
+    assert!(deleted.applicable() && deleted.migration.links_deleted == 1, "{deleted:?}");
+    let latest = bounded(json!([{ "action": "keep_latest" }]));
+    o.schema_apply(&ctx(), set(json!({ "changes": [latest] }))).unwrap();
+    assert_eq!(owned_by(&o, "person:a"), 2);
+    assert_eq!(owned_by(&o, "person:b"), 1);
+}
+
+#[test]
+fn a_new_inverse_card_maximum_counts_the_links_that_end_at_an_object() {
+    let o = ownership();
+    let bounded = |migrations: Value| put_link(&o, "owns", json!({ "inverse_card": "0..1" }), migrations);
+    let p = plan_of(&o, bounded(json!([])));
+    assert_eq!(
+        p.needs_migration,
+        ["1 entities are the target of more than 1 owns links (inverse_card 0..1): add keep_latest, delete_links or \
+          acknowledge with check card"]
+    );
+    assert_eq!(p.issue_samples[0].sample, ["project:p1"]);
+    let latest = plan_of(&o, bounded(json!([{ "action": "keep_latest" }])));
+    assert!(latest.applicable() && latest.migration.links_deleted == 1, "{latest:?}");
+}
+
+#[test]
+fn a_new_card_minimum_is_resolved_only_by_an_acknowledgement() {
+    let o = ownership();
+    let needed = |migrations: Value| put_link(&o, "belongs_to", json!({ "card": "1.." }), migrations);
+    let p = plan_of(&o, needed(json!([])));
+    assert_eq!(
+        p.needs_migration,
+        ["1 entities have fewer than 1 belongs_to links (card 1..): fix the data first, or add acknowledge with \
+          check card"]
+    );
+    assert_eq!(p.issue_samples[0].sample, ["ticket:t2"]);
+    for removal in ["keep_latest", "delete_links"] {
+        let p = plan_of(&o, needed(json!([{ "action": removal }])));
+        assert!(!p.applicable(), "{removal} cannot add the missing link: {p:?}");
+    }
+    only_its_check_acknowledges(&o, "card", "1 entities keep fewer than 1 belongs_to links", needed);
+}
+
+#[test]
+fn a_type_that_starts_to_implement_an_interface_comes_under_its_link_minimum() {
+    let o = ownership();
+    let implements = |migrations: Value| put_type(&o, "doc", json!({ "implements": ["reviewable"] }), migrations);
+    let p = plan_of(&o, implements(json!([])));
+    assert_eq!(
+        p.needs_migration,
+        ["1 entities have fewer than 1 reviewed_by links (card 1..): fix the data first, or add acknowledge with \
+          check card"]
+    );
+    assert_eq!(p.issue_samples[0].change, Some(0));
+    only_its_check_acknowledges(&o, "card", "keep fewer than 1 reviewed_by links", implements);
+}
+
+// ── acknowledge ──────────────────────────────────────────────────────────
+
+#[test]
+fn an_acknowledge_with_an_unknown_check_is_a_plan_error() {
+    let o = people_with_a_shared_email();
+    let p = plan_of(
+        &o,
+        put_type(&o, "person", json!({ "unique": [["email"]] }), json!([{ "action": "acknowledge", "check": "uniq" }])),
+    );
+    assert!(!p.valid);
+    assert!(
+        p.errors.contains(
+            &"acknowledge: unknown check uniq (one of unique_conflict, undeclared_property, link_properties, card)"
+                .to_string()
+        ),
+        "{:?}",
+        p.errors
+    );
+}
+
+#[test]
+fn a_checked_acknowledge_needs_the_typed_writer() {
+    let checked = set(json!({ "changes": [], "migrations": [{ "action": "acknowledge", "check": "card" }] }));
+    assert_eq!(checked.min_writer(), Some(onto_core::schema::TYPED_WRITER));
+    let bare = set(json!({ "changes": [], "migrations": [{ "action": "acknowledge" }] }));
+    assert_eq!(bare.min_writer(), None);
+}
+
+// ── loosening ────────────────────────────────────────────────────────────
+
+const TYPED: &str = r#"
+[object_types.person]
+unique = [["email"]]
+properties.email = { type = "string" }
+properties.age = { type = "int", min = 0, max = 150 }
+properties.tags = { type = "list", items = "string" }
+
+[object_types.vendor]
+closed = true
+properties.name = { type = "string" }
+
+[object_types.project]
+
+[link_types.owns]
+from = ["person"]
+to = ["project"]
+closed = true
+card = "0..2"
+inverse_card = "0..1"
+properties.since = { type = "date" }
+"#;
+
+/// `change` is not breaking, names `reason`, and makes the plan at least
+/// medium risk with a risk reason that names it too.
+fn loosens(o: &Ontology, change: Value, reason: &str) {
+    let p = plan_of(o, change);
+    assert!(p.applicable() && !p.breaking, "{p:?}");
+    assert!(p.changes[0].reasons.iter().any(|r| r == reason), "{:?}", p.changes[0].reasons);
+    assert!(p.risk >= Risk::Medium, "{:?}", p.risk_reasons);
+    assert!(p.risk_reasons.iter().any(|r| r.contains(reason)), "{:?}", p.risk_reasons);
+}
+
+#[test]
+fn removing_or_loosening_an_enforced_declaration_is_visible() {
+    let o = world(TYPED);
+    loosens(&o, put_type(&o, "person", json!({ "unique": [] }), json!([])), "drops unique (email) of person");
+    loosens(&o, put_type(&o, "vendor", json!({ "closed": false }), json!([])), "opens closed type vendor");
+    loosens(&o, put_link(&o, "owns", json!({ "closed": null }), json!([])), "opens closed link type owns");
+    loosens(&o, put_link(&o, "owns", json!({ "card": "0..5" }), json!([])), "loosens card of owns from 0..2 to 0..5");
+    loosens(&o, put_link(&o, "owns", json!({ "inverse_card": null }), json!([])), "drops inverse_card 0..1 of owns");
+    loosens(&o, put_link(&o, "owns", json!({ "properties": {} }), json!([])), "drops link property since of owns");
+    let age = json!({ "op": "put_property", "object_type": "person", "name": "age",
+        "def": { "type": "int", "min": -5 } });
+    loosens(&o, age.clone(), "lowers min of person.age from 0 to -5");
+    loosens(&o, age, "drops max 150 of person.age");
+    let tags = json!({ "op": "put_property", "object_type": "person", "name": "tags", "def": { "type": "list" } });
+    loosens(&o, tags, "drops items (string) of person.tags");
+    // Tightening and editing leave no such reason.
+    let p = plan_of(&o, put_type(&o, "vendor", json!({ "description": "Supplier." }), json!([])));
+    assert!(p.changes[0].reasons.is_empty() && p.risk == Risk::Low, "{p:?}");
+}
+
+// ── property renames and deletes ─────────────────────────────────────────
+
+const STAFF: &str = r#"
+[object_types.person]
+unique = [["email"]]
+properties.email = { type = "string" }
+
+[object_types.employee]
+extends = "person"
+unique = [["email", "team"]]
+properties.team = { type = "string" }
+
+[object_types.contractor]
+extends = "person"
+unique = [["email"]]
+properties.email = { type = "string", description = "Agency address." }
+"#;
+
+#[test]
+fn renaming_a_property_renames_it_in_unique_tuples_where_it_is_inherited() {
+    let o = world(STAFF);
+    // Shared values accepted before (acknowledged) do not come back with the rename.
+    o.apply(
+        &ctx(),
+        vec![
+            Mutation::Upsert(EntityInput::new("employee", "e1", "E1").prop("email", "x@test").prop("team", "core")),
+            Mutation::Upsert(EntityInput::new("contractor", "c1", "C1").prop("email", "c@test")),
+        ],
+    )
+    .unwrap();
+    let rename = set(json!({ "changes": [
+        { "op": "rename_property", "object_type": "person", "from": "email", "to": "mail" } ] }));
+    let p = o.schema_plan(&admin(), &rename).unwrap();
+    assert!(p.applicable() && p.issue_samples.is_empty(), "{p:?}");
+    o.schema_apply(&ctx(), rename).unwrap();
+    let s = o.schema();
+    assert_eq!(s.object_types["person"].unique, [["mail"]]);
+    assert_eq!(s.object_types["employee"].unique, [["mail", "team"]]);
+    assert_eq!(s.object_types["contractor"].unique, [["email"]], "contractor declares its own email");
+    assert_eq!(o.get(&admin(), "employee:e1").unwrap().props["mail"], json!("x@test"));
+}
+
+#[test]
+fn a_rename_keeps_acknowledged_shared_values_acknowledged() {
+    let o = people_with_a_shared_email();
+    let ack = json!([{ "action": "acknowledge", "check": "unique_conflict" }]);
+    o.schema_apply(&ctx(), set(json!({ "changes": [put_type(&o, "person", json!({ "unique": [["email"]] }), ack)] })))
+        .unwrap();
+    for change in [
+        json!({ "op": "rename_property", "object_type": "person", "from": "email", "to": "mail" }),
+        json!({ "op": "rename_object_type", "from": "person", "to": "member" }),
+    ] {
+        let p = plan_of(&o, change.clone());
+        assert!(p.applicable() && p.issue_samples.is_empty(), "{change}: {p:?}");
+    }
+}
+
+#[test]
+fn renaming_a_link_type_keeps_acknowledged_links_acknowledged() {
+    let o = ownership();
+    let typed = put_link(
+        &o,
+        "owns",
+        json!({ "card": "0..2", "properties": { "since": { "type": "date" } } }),
+        json!([{ "action": "acknowledge", "check": "card" }, { "action": "acknowledge", "check": "link_properties" }]),
+    );
+    o.schema_apply(&ctx(), set(json!({ "changes": [typed] }))).unwrap();
+    let rename = set(json!({ "changes": [ { "op": "rename_link_type", "from": "owns", "to": "holds" } ] }));
+    let p = o.schema_plan(&admin(), &rename).unwrap();
+    assert!(p.applicable() && p.issue_samples.is_empty(), "{p:?}");
+    o.schema_apply(&ctx(), rename).unwrap();
+    assert_eq!(o.neighbors(&admin(), "person:a", Some("holds")).unwrap().len(), 3);
+}
+
+#[test]
+fn deleting_a_property_drops_the_unique_tuples_that_name_it() {
+    let o = world(STAFF);
+    let delete = set(json!({ "changes": [ { "op": "delete_property", "object_type": "person", "name": "email" } ] }));
+    let p = o.schema_plan(&admin(), &delete).unwrap();
+    assert!(p.applicable(), "{p:?}");
+    for tuple in ["unique (email) of person", "unique (email, team) of employee"] {
+        assert!(p.warnings.contains(&format!("delete_property person.email drops {tuple}")), "{:?}", p.warnings);
+        assert!(p.changes[0].reasons.contains(&format!("drops {tuple}")), "{:?}", p.changes[0].reasons);
+    }
+    o.schema_apply(&ctx(), delete).unwrap();
+    let s = o.schema();
+    assert!(s.object_types["person"].unique.is_empty() && s.object_types["employee"].unique.is_empty());
+    assert_eq!(s.object_types["contractor"].unique, [["email"]], "contractor's own email stays");
+}
+
+// ── replays (D6) ─────────────────────────────────────────────────────────
+
+const GADGETS: &str = r#"
+[object_types.gadget]
+properties.color = { type = "string" }
+properties.serial = { type = "string" }
+
+[object_types.device]
+closed = true
+properties.serial = { type = "string", required = true }
+"#;
+
+#[test]
+fn a_retype_into_a_closed_kind_is_judged_by_the_plan_and_the_dry_run_keeps_the_older_rules() {
+    let o = world(GADGETS);
+    o.upsert(&ctx(), EntityInput::new("gadget", "g1", "G1").prop("color", "red")).unwrap();
+    let retype = |migrations: Value| {
+        let mut all = json!([{ "action": "retype", "to": "device" }]);
+        all.as_array_mut().unwrap().extend(migrations.as_array().cloned().unwrap_or_default());
+        set(json!({ "changes": [ { "op": "delete_object_type", "name": "gadget", "migrations": all } ] }))
+    };
+    // The moved object brings a value closed device does not declare...
+    let p = o.schema_plan(&admin(), &retype(json!([]))).unwrap();
+    assert_eq!(
+        p.needs_migration,
+        ["1 device entities hold color, which closed device does not declare: add drop_values or acknowledge with \
+          check undeclared_property"]
+    );
+    assert_eq!(p.issue_samples[0].change, Some(0), "attributed to the change that retypes into device");
+    // ...and the migration's dry run still applies the older rules: the
+    // re-created object lacks a required property.
+    let acknowledged = json!([{ "action": "acknowledge", "check": "undeclared_property" }]);
+    let p = o.schema_plan(&admin(), &retype(acknowledged.clone())).unwrap();
+    assert!(!p.valid, "{p:?}");
+    assert!(
+        p.errors.iter().any(|e| e.starts_with("migration does not validate") && e.contains("serial")),
+        "{:?}",
+        p.errors
+    );
+    o.upsert(&ctx(), EntityInput::new("gadget", "g1", "G1").prop("color", "red").prop("serial", "s1")).unwrap();
+    o.schema_apply(&ctx(), retype(acknowledged)).unwrap();
+    // The acknowledged value moved unjudged (D6); writes after it are judged.
+    assert_eq!(o.get(&admin(), "device:g1").unwrap().props["color"], json!("red"));
+    let e = o.upsert(&ctx(), EntityInput::new("device", "g1", "G1").prop("color", "blue")).unwrap_err();
+    assert_eq!(e.check(), Some("undeclared_property"), "{e}");
+}
+
+mod pg {
+    use super::*;
+    use crate::common::TestTenant;
+
+    #[test]
+    fn an_acknowledged_tuple_binds_new_writes_on_postgres() {
+        let Some(pg) = TestTenant::new("typed_evolution_unique") else { return };
+        let o = pg.open(Schema::from_toml(PEOPLE).unwrap(), onto_core::OntologyOptions::default());
+        o.apply(&ctx(), vec![Mutation::Upsert(person("a", "x@test")), Mutation::Upsert(person("b", "x@test"))])
+            .unwrap();
+        let unique = |migrations: Value| put_type(&o, "person", json!({ "unique": [["email"]] }), migrations);
+        assert!(!plan_of(&o, unique(json!([{ "action": "acknowledge" }]))).applicable());
+        let ack = unique(json!([{ "action": "acknowledge", "check": "unique_conflict" }]));
+        o.schema_apply(&ctx(), set(json!({ "changes": [ack] }))).unwrap();
+        // Another process opens the stored schema and judges by it.
+        let other = pg.open(Schema::from_toml(PEOPLE).unwrap(), onto_core::OntologyOptions::default());
+        let e = other.upsert(&ctx(), person("c", "x@test")).unwrap_err();
+        assert_eq!(e.check(), Some("unique_conflict"), "{e}");
+        other.upsert(&ctx(), person("b", "x@test").prop("team", "core")).unwrap();
+        assert_eq!(other.get(&admin(), "person:a").unwrap().props["email"], json!("x@test"));
+    }
+}

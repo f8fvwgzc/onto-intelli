@@ -154,7 +154,7 @@ impl<'a> Tuple<'a> {
 /// timestamp as epoch milliseconds, so `2026-01-01` equals its millisecond
 /// value (a string that is no date or date-time stays as written). A string
 /// is borrowed, not copied.
-fn canonical(v: &Value, timestamp: bool) -> Cow<'_, str> {
+pub(crate) fn canonical(v: &Value, timestamp: bool) -> Cow<'_, str> {
     if timestamp && let Some(ms) = v.as_str().and_then(parse_ts) {
         return Cow::Owned(ms.to_string());
     }
@@ -168,7 +168,7 @@ fn canonical(v: &Value, timestamp: bool) -> Cow<'_, str> {
 
 /// The links of a type a bound counts, at one object.
 #[derive(Clone, Copy)]
-enum End {
+pub(crate) enum End {
     /// Links that start at the object (`card`).
     Source,
     /// Links that end at the object (`inverse_card`).
@@ -180,7 +180,11 @@ enum End {
 impl End {
     /// The objects of `key` this end counts the link for.
     fn of(self, key: &LinkKey) -> impl Iterator<Item = &str> {
-        let (from, to) = (key.0.as_str(), key.2.as_str());
+        self.ends(&key.0, &key.2)
+    }
+
+    /// The objects of a link from `from` to `to` this end counts it for.
+    pub(crate) fn ends<'k>(self, from: &'k str, to: &'k str) -> impl Iterator<Item = &'k str> {
         let ids = match self {
             End::Source => [Some(from), None],
             End::Target => [Some(to), None],
@@ -203,7 +207,7 @@ impl End {
     /// May an object of `kind` take part in `lt` at this end? Only such
     /// objects are held to a minimum. An empty list allows any kind but
     /// cannot carry a minimum (compile refuses one), so it holds none here.
-    fn allows(self, schema: &Schema, lt: &LinkType, kind: &str) -> bool {
+    pub(crate) fn allows(self, schema: &Schema, lt: &LinkType, kind: &str) -> bool {
         let named = |list: &[String]| !list.is_empty() && list.iter().any(|k| schema.kind_is(kind, k));
         match self {
             End::Source => named(&lt.from),
@@ -230,6 +234,20 @@ impl End {
     }
 }
 
+/// The bounds `lt` declares, each with the end whose links it counts and
+/// its field name: `card` at the source (at either end for a symmetric
+/// type), `inverse_card` at the target.
+pub(crate) fn bounds(lt: &LinkType) -> Vec<(End, &'static str, Card)> {
+    if lt.symmetric {
+        lt.card.map(|c| (End::Either, "card", c)).into_iter().collect()
+    } else {
+        [(End::Source, "card", lt.card), (End::Target, "inverse_card", lt.inverse_card)]
+            .into_iter()
+            .filter_map(|(end, field, card)| card.map(|c| (end, field, c)))
+            .collect()
+    }
+}
+
 /// The bounds of `lt` on the delta of the commit (D3): an object the commit
 /// creates (a stored one it deleted and wrote again included,
 /// [`Stage::before`]) is held to the plain bounds; one that existed before
@@ -239,16 +257,8 @@ impl End {
 /// (`card_min`), so an acknowledged violator can be repaired step by step.
 /// Links removed because their other end was deleted count.
 fn judge_card(schema: &Schema, st: &Stage<'_>, p: &Principal, lt: &LinkType) -> Result<()> {
-    let bounds: Vec<(End, &str, Card)> = if lt.symmetric {
-        lt.card.map(|c| (End::Either, "card", c)).into_iter().collect()
-    } else {
-        [(End::Source, "card", lt.card), (End::Target, "inverse_card", lt.inverse_card)]
-            .into_iter()
-            .filter_map(|(end, field, card)| card.map(|c| (end, field, c)))
-            .collect()
-    };
     let rel = lt.name.as_str();
-    for (end, field, card) in bounds {
+    for (end, field, card) in bounds(lt) {
         // Net links of the type the commit adds (+) or removes (-) at each object.
         let mut delta: BTreeMap<&str, i64> = BTreeMap::new();
         let added = st.link_put.keys().filter(|k| k.1 == rel && st.g.get_link(&k.0, &k.1, &k.2).is_none());
