@@ -22,6 +22,8 @@ pub fn package_combos() -> Vec<Vec<&'static str>> {
         vec!["enterprise", "data-catalog"],
         vec!["enterprise", "data-catalog", "code"],
         vec!["enterprise", "data-catalog", "code", "nexc-execution"],
+        // builtin:code-graph, opted in after the default layers.
+        vec!["enterprise", "data-catalog", "code", "code-graph"],
     ];
     // Packages that also load on their own are covered on their own;
     // industry packs layer on enterprise, so they are covered there.

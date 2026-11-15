@@ -147,6 +147,14 @@ pub struct PackMeta {
     /// What the sample data shows, including its one deliberate shape violation.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub sample_note: String,
+    /// A preview: its names and shapes may still change in a later version.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preview: bool,
+    /// For a vocabulary another engine writes into (`builtin:code-graph`),
+    /// the version of that engine's projection it follows, never the
+    /// engine's storage schema version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projection: Option<u32>,
 }
 
 /// A registered pack: its metadata, schema layer and sample data.

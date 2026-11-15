@@ -1,0 +1,246 @@
+# code-graph: the architecture-level picture of a codebase, as
+# local-graph-intelli-engine ("lge") projects its code index. lge keeps
+# files, symbols, calls and imports in its own database; only a coarse,
+# typed projection lands here: the components of a repository, the API
+# endpoints, tables and message channels their code touches, and the edges
+# between them, each observed edge with its provenance (confidence, method,
+# evidence). docs/CODE_GRAPH.md is the contract for lge (vocabulary, ids,
+# export); docs/design/TYPED.md section 10 records why.
+#
+# Opt in after the default layers:
+#   extend = ["builtin:data-catalog", "builtin:code", "builtin:code-graph"]
+# It needs builtin:enterprise (service, repository) and defines only new
+# names, so it never redefines a type or relation of another package.
+#
+# Preview, projection 1 (the [pack] table): names may still change before
+# the projection version moves on. The projection version is the shape of
+# lge's export, not lge's storage schema version.
+#
+# Ids follow a frozen recipe (onto_core::code_graph::id): the values of the
+# type's unique tuple, each escaped ('%' to %25, '.' to %2E, '>' to %3E,
+# control characters to %XX per UTF-8 byte), joined with '.', after
+# '{kind}:'. At most 256 bytes. Examples: code_index:shop,
+# code_component:shop.services/orders, code_component:shop.%2E (the root),
+# api_endpoint:shop.GET./v1/orders/{id}, code_table:shop.orders.
+#
+# Observed link types are closed and carry the provenance properties; no
+# link type declares a minimum (exports arrive in chunks).
+
+[pack]
+id = "code-graph"
+title = "Code graph (lge projection)"
+version = "0.1.0"
+description = "The architecture-level projection of a code index written by local-graph-intelli-engine: components, API endpoints, tables, message channels and the observed edges between them, with provenance."
+requires = ["enterprise"]
+preview = true
+projection = 1
+
+# ── Objects ──────────────────────────────────────────────────────────────────
+
+[object_types.code_index]
+label = "Code index"
+category = "container"
+icon = "scan-search"
+color = "#5b21b6"
+description = "One lge index of a repository: the commit it read, whether the tree was dirty, and the projection version its export follows."
+instruction = "Written by the lge export, one per source, never by hand. Its id is code_index:{source}. Indexing the same source again updates this object (commit, dirty) rather than creating another. Every object of the projection links to it with in_code_index."
+unique = [["source"]]
+properties.source = { type = "string", required = true, pattern = '^[a-z0-9_-]{1,40}$', description = "The index name, unique per store: use the repository connector's name, so that repository:{source} exists." }
+properties.commit = { type = "string", pattern = '^[0-9a-f]{7,64}$', description = "The commit the index read (hex); absent when the tree is not a git checkout." }
+properties.dirty = { type = "bool", description = "The working tree had uncommitted changes when it was indexed." }
+properties.service_depth = { type = "int", min = 0, description = "How many directory levels below the root lge looked for components." }
+properties.projection = { type = "int", required = true, min = 1, description = "The projection version the export follows (1), not lge's storage schema version." }
+
+[object_types.code_component]
+label = "Code component"
+category = "artifact"
+icon = "boxes"
+color = "#6d28d9"
+description = "A directory of a codebase that lge treats as one unit (lge's Service): code that is built, deployed or owned together."
+instruction = "Written by the lge export, never by hand. It is code, not a running service: link the enterprise service it runs as with runs_as. Its identity is (source, path), path being the directory relative to the repository root ('.' for the root), so its id is code_component:{source}.{path} with the parts escaped by the frozen recipe."
+unique = [["source", "path"]]
+properties.source = { type = "string", required = true, pattern = '^[a-z0-9_-]{1,40}$', description = "The index it belongs to (code_index.source)." }
+properties.path = { type = "string", required = true, description = "The directory relative to the repository root, '/'-separated ('.' for the root)." }
+
+[object_types.api_endpoint]
+label = "API endpoint"
+category = "artifact"
+icon = "plug"
+color = "#8b5cf6"
+description = "An HTTP endpoint that a component's code declares (lge's ApiEndpoint, placeholders left out)."
+instruction = "Written by the lge export, never by hand. Its identity is (source, http_method, route), the route as the router declares it. The components that expose it and call it are its exposes_api and calls_api links."
+unique = [["source", "http_method", "route"]]
+properties.source = { type = "string", required = true, pattern = '^[a-z0-9_-]{1,40}$', description = "The index it belongs to (code_index.source)." }
+properties.http_method = { type = "string", required = true, pattern = '^[A-Z]{1,16}$', description = "The method in upper case, as the router declares it (GET, POST, ...)." }
+properties.route = { type = "string", required = true, description = "The path template as the router declares it (/v1/orders/{id})." }
+
+[object_types.code_table]
+label = "Code table"
+category = "artifact"
+icon = "sheet"
+color = "#a78bfa"
+description = "A database table that a component's code reads or writes (lge's DbTable), named as the code names it."
+instruction = "Written by the lge export, never by hand. Its identity is (source, name), the name lower-cased as lge's id is. It is the table as code refers to it, not the data catalog's table, which comes from the database itself."
+unique = [["source", "name"]]
+properties.source = { type = "string", required = true, pattern = '^[a-z0-9_-]{1,40}$', description = "The index it belongs to (code_index.source)." }
+properties.name = { type = "string", required = true, pattern = '^[^A-Z]+$', description = "The table name, lower-cased (capital letters A-Z are refused)." }
+
+[object_types.message_channel]
+label = "Message channel"
+category = "artifact"
+icon = "inbox"
+color = "#c084fc"
+description = "A queue, topic or stream that a component's code publishes to or consumes from (lge's Queue)."
+instruction = "Written by the lge export, never by hand. Its identity is (source, name), the name as the code names it. The components on either side are its publishes_to and consumes_from links."
+unique = [["source", "name"]]
+properties.source = { type = "string", required = true, pattern = '^[a-z0-9_-]{1,40}$', description = "The index it belongs to (code_index.source)." }
+properties.name = { type = "string", required = true, description = "The channel name as the code names it." }
+
+# ── Observed edges ───────────────────────────────────────────────────────────
+# Lifted by lge from symbols to their component. Closed, with the provenance
+# of the edge: confidence and method are required, the evidence is optional.
+# The commit is on code_index, not on each edge.
+
+[link_types.component_depends_on]
+label = "Component depends on"
+description = "The component needs code, an endpoint, a table or a queue of the other component (from calls, imports, inheritance and references, and from shared endpoints, tables and queues). Not a work dependency: code cycles stay out of work-item reports."
+instruction = "Written by the lge export, never by hand. method static means the code states the dependency; inferred means lge matched it by name, so check confidence and the evidence before relying on it."
+from = ["code_component"]
+to = ["code_component"]
+inverse = "component_required_by"
+weight = 0.7
+closed = true
+properties.confidence = { type = "float", required = true, min = 0, max = 1, description = "How sure lge is of the edge, from 0 to 1." }
+properties.method = { type = "enum", values = ["static", "inferred"], required = true, description = "static: read from the code; inferred: matched by lge's heuristics." }
+properties.evidence_file = { type = "string", description = "The file holding the evidence, relative to the repository root." }
+properties.start_line = { type = "int", min = 1, description = "First line of the evidence (1-based)." }
+properties.end_line = { type = "int", min = 1, description = "Last line of the evidence (1-based)." }
+
+[link_types.exposes_api]
+label = "Exposes API"
+description = "The component's code declares and serves the endpoint."
+instruction = "Written by the lge export, never by hand. Check method and confidence before relying on an inferred edge."
+from = ["code_component"]
+to = ["api_endpoint"]
+inverse = "exposed_by_component"
+weight = 0.7
+closed = true
+properties.confidence = { type = "float", required = true, min = 0, max = 1, description = "How sure lge is of the edge, from 0 to 1." }
+properties.method = { type = "enum", values = ["static", "inferred"], required = true, description = "static: read from the code; inferred: matched by lge's heuristics." }
+properties.evidence_file = { type = "string", description = "The file holding the evidence, relative to the repository root." }
+properties.start_line = { type = "int", min = 1, description = "First line of the evidence (1-based)." }
+properties.end_line = { type = "int", min = 1, description = "Last line of the evidence (1-based)." }
+
+[link_types.calls_api]
+label = "Calls API"
+description = "The component's code sends requests to the endpoint."
+instruction = "Written by the lge export, never by hand. Check method and confidence before relying on an inferred edge."
+from = ["code_component"]
+to = ["api_endpoint"]
+inverse = "called_by_component"
+weight = 0.7
+closed = true
+properties.confidence = { type = "float", required = true, min = 0, max = 1, description = "How sure lge is of the edge, from 0 to 1." }
+properties.method = { type = "enum", values = ["static", "inferred"], required = true, description = "static: read from the code; inferred: matched by lge's heuristics." }
+properties.evidence_file = { type = "string", description = "The file holding the evidence, relative to the repository root." }
+properties.start_line = { type = "int", min = 1, description = "First line of the evidence (1-based)." }
+properties.end_line = { type = "int", min = 1, description = "Last line of the evidence (1-based)." }
+
+[link_types.reads_table]
+label = "Reads table"
+description = "The component's code reads rows of the table."
+instruction = "Written by the lge export, never by hand. Check method and confidence before relying on an inferred edge."
+from = ["code_component"]
+to = ["code_table"]
+inverse = "read_by_component"
+weight = 0.6
+closed = true
+properties.confidence = { type = "float", required = true, min = 0, max = 1, description = "How sure lge is of the edge, from 0 to 1." }
+properties.method = { type = "enum", values = ["static", "inferred"], required = true, description = "static: read from the code; inferred: matched by lge's heuristics." }
+properties.evidence_file = { type = "string", description = "The file holding the evidence, relative to the repository root." }
+properties.start_line = { type = "int", min = 1, description = "First line of the evidence (1-based)." }
+properties.end_line = { type = "int", min = 1, description = "Last line of the evidence (1-based)." }
+
+[link_types.writes_table]
+label = "Writes table"
+description = "The component's code inserts, updates or deletes rows of the table."
+instruction = "Written by the lge export, never by hand. Check method and confidence before relying on an inferred edge."
+from = ["code_component"]
+to = ["code_table"]
+inverse = "written_by_component"
+weight = 0.7
+closed = true
+properties.confidence = { type = "float", required = true, min = 0, max = 1, description = "How sure lge is of the edge, from 0 to 1." }
+properties.method = { type = "enum", values = ["static", "inferred"], required = true, description = "static: read from the code; inferred: matched by lge's heuristics." }
+properties.evidence_file = { type = "string", description = "The file holding the evidence, relative to the repository root." }
+properties.start_line = { type = "int", min = 1, description = "First line of the evidence (1-based)." }
+properties.end_line = { type = "int", min = 1, description = "Last line of the evidence (1-based)." }
+
+[link_types.publishes_to]
+label = "Publishes to"
+description = "The component's code sends messages to the channel."
+instruction = "Written by the lge export, never by hand. Check method and confidence before relying on an inferred edge."
+from = ["code_component"]
+to = ["message_channel"]
+inverse = "published_by_component"
+weight = 0.6
+closed = true
+properties.confidence = { type = "float", required = true, min = 0, max = 1, description = "How sure lge is of the edge, from 0 to 1." }
+properties.method = { type = "enum", values = ["static", "inferred"], required = true, description = "static: read from the code; inferred: matched by lge's heuristics." }
+properties.evidence_file = { type = "string", description = "The file holding the evidence, relative to the repository root." }
+properties.start_line = { type = "int", min = 1, description = "First line of the evidence (1-based)." }
+properties.end_line = { type = "int", min = 1, description = "Last line of the evidence (1-based)." }
+
+[link_types.consumes_from]
+label = "Consumes from"
+description = "The component's code receives messages from the channel."
+instruction = "Written by the lge export, never by hand. Check method and confidence before relying on an inferred edge."
+from = ["code_component"]
+to = ["message_channel"]
+inverse = "consumed_by_component"
+weight = 0.6
+closed = true
+properties.confidence = { type = "float", required = true, min = 0, max = 1, description = "How sure lge is of the edge, from 0 to 1." }
+properties.method = { type = "enum", values = ["static", "inferred"], required = true, description = "static: read from the code; inferred: matched by lge's heuristics." }
+properties.evidence_file = { type = "string", description = "The file holding the evidence, relative to the repository root." }
+properties.start_line = { type = "int", min = 1, description = "First line of the evidence (1-based)." }
+properties.end_line = { type = "int", min = 1, description = "Last line of the evidence (1-based)." }
+
+# ── Structure ────────────────────────────────────────────────────────────────
+
+[link_types.runs_as]
+label = "Runs as"
+description = "The component's code runs as the service: an enterprise service, a running thing with health states."
+instruction = "Asserted by people or by deployment connectors, never by the lge export, which cannot see what runs where. A component may run as several services."
+from = ["code_component"]
+to = ["service"]
+inverse = "runs_code"
+weight = 0.8
+
+[link_types.in_code_index]
+label = "In code index"
+description = "The object belongs to the projection of this index."
+instruction = "Written by the lge export for every object it projects, so an index lists everything it holds; never by hand. Each object is in exactly one index: the one its source names."
+from = ["code_component", "api_endpoint", "code_table", "message_channel"]
+to = ["code_index"]
+inverse = "code_index_of"
+cardinality = "one"
+weight = 0.3
+closed = true
+
+[link_types.indexes_repository]
+label = "Indexes repository"
+description = "The index was made from this repository."
+instruction = "Written by the lge export, to repository:{source}; that repository must already exist, which the repository connector of the same name ensures."
+from = ["code_index"]
+to = ["repository"]
+inverse = "indexed_by"
+cardinality = "one"
+weight = 0.5
+closed = true
+
+[glossary.kinds]
+endpoint = "api_endpoint"
+endpoints = "api_endpoint"
+queue = "message_channel"
+queues = "message_channel"

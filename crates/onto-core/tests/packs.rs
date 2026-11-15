@@ -456,6 +456,48 @@ fn pack_names_never_collide() {
     assert_eq!(broken[0].namespace, "unparsable");
 }
 
+/// `builtin:code-graph` (docs/design/TYPED.md section 10) is not a pack, but
+/// its names are new by contract: no type, link type or inverse of it is a
+/// name of another package, it is no glossary word of any package, and its
+/// own glossary words are not names.
+#[test]
+fn code_graph_names_never_collide_with_another_package() {
+    let found = packs::collisions_in(PACKAGES, &["code-graph"]);
+    assert!(found.is_empty(), "{found:#?}");
+    let own: toml::Table = toml::from_str(onto_core::code_graph::SCHEMA).unwrap();
+    let mut names: BTreeSet<String> = names_of(&own, "object_types").into_iter().collect();
+    for (rel, def) in own["link_types"].as_table().unwrap() {
+        names.insert(rel.clone());
+        names.extend(def.get("inverse").and_then(|v| v.as_str()).map(str::to_string));
+    }
+    let (mut others, mut words) = (BTreeSet::new(), BTreeSet::new());
+    for (_, text) in PACKAGES {
+        let t: toml::Table = toml::from_str(text).unwrap();
+        others.extend(names_of(&t, "object_types").into_iter().chain(names_of(&t, "interfaces")));
+        others.extend(names_of(&t, "link_types"));
+        for lt in t.get("link_types").and_then(|v| v.as_table()).into_iter().flat_map(|t| t.values()) {
+            others.extend(lt.get("inverse").and_then(|v| v.as_str()).map(str::to_string));
+        }
+        let glossary = t.get("glossary").and_then(|g| g.as_table()).cloned().unwrap_or_default();
+        for section in ["kinds", "relations", "dimensions"] {
+            words.extend(names_of(&glossary, section));
+        }
+    }
+    let shared: Vec<&String> = names.iter().filter(|n| words.contains(*n)).collect();
+    assert!(shared.is_empty(), "code-graph names that are glossary words: {shared:?}");
+    let glossary = own["glossary"]["kinds"].as_table().unwrap();
+    let named: Vec<&String> = glossary.keys().filter(|w| others.contains(*w)).collect();
+    assert!(named.is_empty(), "code-graph glossary words that are names: {named:?}");
+
+    // The check sees inverse names: reusing data-catalog's read_by is caught.
+    let rogue = onto_core::code_graph::SCHEMA.replace("inverse = \"read_by_component\"", "inverse = \"read_by\"");
+    assert_ne!(rogue, onto_core::code_graph::SCHEMA);
+    let mut layers: Vec<(&str, &str)> = PACKAGES.iter().filter(|(n, _)| *n != "code-graph").copied().collect();
+    layers.push(("code-graph", &rogue));
+    let caught = packs::collisions_in(&layers, &["code-graph"]);
+    assert!(caught.iter().any(|c| c.namespace == "names" && c.name == "read_by"), "{caught:#?}");
+}
+
 // ── samples ──────────────────────────────────────────────────────────────
 
 #[test]

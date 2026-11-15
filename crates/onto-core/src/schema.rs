@@ -30,6 +30,12 @@ pub const DATA_CATALOG_SCHEMA: &str = include_str!("../schemas/data-catalog.toml
 /// by the repository connector (layered after data-catalog by default).
 pub const CODE_SCHEMA: &str = include_str!("../schemas/code.toml");
 
+/// The architecture-level projection of a code index that
+/// local-graph-intelli-engine writes: components, endpoints, tables and
+/// channels, and the edges between them with provenance (a preview,
+/// layered after code; see [`crate::code_graph`]).
+pub const CODE_GRAPH_SCHEMA: &str = include_str!("../schemas/code-graph.toml");
+
 /// Built-in schema packages, layered with `extend = ["builtin:<name>"]`.
 /// The industry packs of [`crate::packs::REGISTRY`] are layers on enterprise.
 pub const PACKAGES: &[(&str, &str)] = &[
@@ -37,6 +43,7 @@ pub const PACKAGES: &[(&str, &str)] = &[
     ("nexc-execution", NEXC_EXECUTION_SCHEMA),
     ("data-catalog", DATA_CATALOG_SCHEMA),
     ("code", CODE_SCHEMA),
+    ("code-graph", CODE_GRAPH_SCHEMA),
     ("manufacturing", crate::packs::MANUFACTURING_SCHEMA),
     ("supply-chain", crate::packs::SUPPLY_CHAIN_SCHEMA),
     ("retail", crate::packs::RETAIL_SCHEMA),

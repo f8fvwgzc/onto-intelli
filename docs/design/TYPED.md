@@ -634,6 +634,34 @@ The contract for lge (no lge change in this phase):
 
 Pruning removed things belongs to the future connector.
 
+*Stage 6 notes (as built; docs/CODE_GRAPH.md is the contract for lge):*
+
+- *Preview and projection* are two new optional fields of the existing package metadata, `[pack]`
+  (`preview = true`, `projection = 1`). The package carries a `[pack]` table (id, title, version 0.1.0,
+  `requires = ["enterprise"]`) but is not an industry pack: it is not in the pack registry or the
+  marketplace. Industry packs serialize as before.
+- *`in_code_index`* runs from every projected kind (`code_component`, `api_endpoint`, `code_table`,
+  `message_channel`), not only components, so an index lists everything it holds and the future connector
+  can find what a new run lacks. It and `indexes_repository` are closed, carry no properties and are
+  single-valued (`cardinality = "one"`, no `card`). `runs_as` stays open. Object types are not closed;
+  only the observed link types are (as above).
+- *Inverse names:* `component_required_by`, and `exposed_by_component`, `called_by_component`,
+  `read_by_component` (`read_by` belongs to data-catalog), `written_by_component`,
+  `published_by_component`, `consumed_by_component`, `runs_code`, `code_index_of`, `indexed_by`.
+- *`code_table.name`* is held lower-cased by the pattern `^[^A-Z]+$`. The schema's regular expressions
+  (regex-lite) have no Unicode case classes, so non-ASCII capitals are the exporter's to lower-case.
+- *Control characters* (Unicode category Cc, U+0000 to U+001F and U+007F to U+009F) escape to `%XX` per
+  UTF-8 byte, so U+0085 is `%C2%85`. `onto_core::code_graph::id` also refuses an unknown kind, the wrong
+  number of parts, an empty part and an invalid `source`; for valid input it is exactly the recipe.
+- *Line form,* so that "byte-stable" is checkable: keys in a fixed order (`op` first), the keys of `props`
+  sorted, `props` left out when empty, no whitespace, raw UTF-8; links sorted by `from`, `rel`, `to`. The
+  `indexes_repository` line needs `repository:{source}` to exist. An object skipped for a long id takes
+  its edges with it.
+- *Existing test scoped:* `builtin_packages_serialize_without_any_typed_key` (tests/typed.rs, stage 1)
+  asserted that no built-in package uses a typed declaration. This package must, so the test now keeps
+  every assertion for every package that predates the typed ontology and checks, for `code-graph`, that
+  it is typed and that all its typed keys are its own.
+
 ## 11. Phase 2: what the review moved out, and what it needs first
 
 | Feature | Needs first |

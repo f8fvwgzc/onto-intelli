@@ -21,6 +21,7 @@ pub mod authority;
 pub mod automate;
 pub mod catalog;
 pub mod changes;
+pub mod code_graph;
 pub mod deps;
 pub mod dsl;
 pub mod engine;

@@ -1,0 +1,19 @@
+{"op":"upsert","id":"code_index:shop","kind":"code_index","title":"shop","props":{"commit":"4f2c9a1e0b7d3c5a8e6f1b2d4c6a8e0f1a3b5c7d","dirty":false,"projection":1,"service_depth":2,"source":"shop"}}
+{"op":"upsert","id":"api_endpoint:shop.GET./v1/orders/{id}%2Ejson","kind":"api_endpoint","title":"GET /v1/orders/{id}.json","props":{"http_method":"GET","route":"/v1/orders/{id}.json","source":"shop"}}
+{"op":"upsert","id":"code_component:shop.services/billing","kind":"code_component","title":"billing","props":{"path":"services/billing","source":"shop"}}
+{"op":"upsert","id":"code_component:shop.services/orders","kind":"code_component","title":"orders","props":{"path":"services/orders","source":"shop"}}
+{"op":"upsert","id":"code_table:shop.orders","kind":"code_table","title":"orders","props":{"name":"orders","source":"shop"}}
+{"op":"upsert","id":"message_channel:shop.order%2Ecreated","kind":"message_channel","title":"order.created","props":{"name":"order.created","source":"shop"}}
+{"op":"link","from":"api_endpoint:shop.GET./v1/orders/{id}%2Ejson","rel":"in_code_index","to":"code_index:shop"}
+{"op":"link","from":"code_component:shop.services/billing","rel":"calls_api","to":"api_endpoint:shop.GET./v1/orders/{id}%2Ejson","props":{"confidence":0.8,"end_line":14,"evidence_file":"services/billing/client.py","method":"inferred","start_line":12}}
+{"op":"link","from":"code_component:shop.services/billing","rel":"component_depends_on","to":"code_component:shop.services/orders","props":{"confidence":0.8,"method":"inferred"}}
+{"op":"link","from":"code_component:shop.services/billing","rel":"consumes_from","to":"message_channel:shop.order%2Ecreated","props":{"confidence":1.0,"end_line":31,"evidence_file":"services/billing/handlers.py","method":"static","start_line":30}}
+{"op":"link","from":"code_component:shop.services/billing","rel":"in_code_index","to":"code_index:shop"}
+{"op":"link","from":"code_component:shop.services/orders","rel":"exposes_api","to":"api_endpoint:shop.GET./v1/orders/{id}%2Ejson","props":{"confidence":1.0,"end_line":21,"evidence_file":"services/orders/routes.py","method":"static","start_line":21}}
+{"op":"link","from":"code_component:shop.services/orders","rel":"in_code_index","to":"code_index:shop"}
+{"op":"link","from":"code_component:shop.services/orders","rel":"publishes_to","to":"message_channel:shop.order%2Ecreated","props":{"confidence":1.0,"end_line":9,"evidence_file":"services/orders/events.py","method":"static","start_line":8}}
+{"op":"link","from":"code_component:shop.services/orders","rel":"reads_table","to":"code_table:shop.orders","props":{"confidence":0.9,"end_line":44,"evidence_file":"services/orders/store.py","method":"static","start_line":40}}
+{"op":"link","from":"code_component:shop.services/orders","rel":"writes_table","to":"code_table:shop.orders","props":{"confidence":1.0,"end_line":55,"evidence_file":"services/orders/store.py","method":"static","start_line":52}}
+{"op":"link","from":"code_index:shop","rel":"indexes_repository","to":"repository:shop"}
+{"op":"link","from":"code_table:shop.orders","rel":"in_code_index","to":"code_index:shop"}
+{"op":"link","from":"message_channel:shop.order%2Ecreated","rel":"in_code_index","to":"code_index:shop"}

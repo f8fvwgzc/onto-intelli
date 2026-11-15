@@ -110,12 +110,32 @@ fn typed_keys(doc: &Value) -> Vec<String> {
     out
 }
 
+/// Built-in packages written for the typed ontology, which use its
+/// declarations by design (`builtin:code-graph`, docs/design/TYPED.md
+/// section 10). Every other package predates it and must not change.
+const TYPED_PACKAGES: [&str; 1] = ["code-graph"];
+
 #[test]
 fn builtin_packages_serialize_without_any_typed_key() {
     for (name, schema) in builtin_schemas() {
         let doc = serde_json::to_value(&schema).unwrap();
-        assert_eq!(typed_keys(&doc), Vec::<String>::new(), "package {name}");
-        assert!(!schema.uses_typed_features(), "package {name}");
+        if TYPED_PACKAGES.contains(&name) {
+            // Its typed keys are all its own: the packages it layers on
+            // still hold none.
+            let text = onto_core::schema::builtin_package(name).unwrap();
+            let own: toml::Table = toml::from_str(text).unwrap();
+            let declares = |section: &str, n: &str| own.get(section).and_then(|s| s.get(n)).is_some();
+            let keys = typed_keys(&doc);
+            assert!(!keys.is_empty() && schema.uses_typed_features(), "package {name}");
+            for key in keys {
+                let mut path = key.split('.');
+                let (section, owner) = (path.next().unwrap_or_default(), path.next().unwrap_or_default());
+                assert!(declares(section, owner), "package {name}: {key} is not its own");
+            }
+        } else {
+            assert_eq!(typed_keys(&doc), Vec::<String>::new(), "package {name}");
+            assert!(!schema.uses_typed_features(), "package {name}");
+        }
         // So its stored documents and fingerprint stay byte for byte.
         let back = Schema::from_json(doc.clone()).unwrap();
         assert_eq!(serde_json::to_value(&back).unwrap(), doc, "package {name}");
