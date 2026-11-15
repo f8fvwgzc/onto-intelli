@@ -498,6 +498,9 @@ every schema file path reaches. Both `extend` layers and `Schema::load` go throu
 refused there.
 
 An input that starts with a render marker (§8.4) is refused: "render with format full and no kinds to edit".
+*(Stage 4 fix:)* a marker line below leading `//` comments, anywhere before the first token, is refused too,
+so a note pasted above a rendering does not make it pass for an editable layer. The whitespace skipped before
+it is the lexer's (space, tab, CR, LF); any other character is a lexical error, as it is everywhere.
 
 ### 8.4 Printer and rendering for agents
 
@@ -528,6 +531,10 @@ The options:
 
   Implementers of a focused interface, and kinds at the far end of included links, appear only in a
   comment (`// also referenced: person, team`), never as declarations. An unknown focus name is an error.
+  *(Stage 4 fix:)* the far end of an included link is its `to` side when its `from` side is empty or touches
+  C (as above), and its `from` side when its `to` side does; a kind that only shares a side with C is not listed. An
+  included interface that names a link also stands at the near end of the direction it names (`rel` at
+  `from`, `^rel` or an inverse name at `to`, both for a symmetric link).
 - `max_bytes`: stop at a declaration boundary. `truncated` and `omitted` say what was left out (each
   omitted declaration as its keyword and name: `type ticket`, `link assigned_to`). The default
   is 32 KiB on the action and MCP surfaces, and none in the library or CLI. *(Stage 4 fix:)* the bound

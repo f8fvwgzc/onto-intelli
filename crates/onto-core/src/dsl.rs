@@ -25,7 +25,9 @@ use std::fmt::{self, Write as _};
 use serde::{Deserialize, Serialize};
 
 pub use crate::schema::Layer;
-use crate::schema::{Card, Cardinality, Category, InterfaceType, LinkType, ObjectType, PropType, PropertyDef, Schema};
+use crate::schema::{
+    Card, Cardinality, Category, Dir, InterfaceType, LinkType, ObjectType, PropType, PropertyDef, Schema,
+};
 use crate::{Error, Result};
 
 /// Largest input [`parse`] reads, in bytes (1 MiB).
@@ -36,7 +38,8 @@ pub const MAX_DIAGNOSTICS: usize = 100;
 
 /// The start of the line a compact or pruned rendering begins with
 /// (`// onto render: compact kinds=issue`). [`parse`] refuses a text that
-/// starts with it: such a rendering is for reading, not an editable layer.
+/// starts with it, also below leading comments: such a rendering is for
+/// reading, not an editable layer.
 pub const RENDER_MARKER: &str = "// onto render:";
 
 /// Why [`parse`] refuses a text that starts with [`RENDER_MARKER`].
@@ -514,8 +517,9 @@ fn unexpected_char(c: char) -> String {
 /// Every error found is reported, each at its line and column: recovery
 /// skips to the next declaration keyword at brace depth 0. An input over
 /// [`MAX_INPUT_BYTES`] is refused whole, and after [`MAX_DIAGNOSTICS`]
-/// errors the parser stops with an overflow note. A text that starts with
-/// [`RENDER_MARKER`] is refused: it is a rendering for reading.
+/// errors the parser stops with an overflow note. A text with a
+/// [`RENDER_MARKER`] comment before its first token is refused: it is a
+/// rendering for reading.
 pub fn parse(text: &str) -> std::result::Result<Layer, Vec<Diagnostic>> {
     if text.len() > MAX_INPUT_BYTES {
         let message = format!(
@@ -532,18 +536,29 @@ pub fn parse(text: &str) -> std::result::Result<Layer, Vec<Diagnostic>> {
     if p.diags.list.is_empty() { Ok(p.layer) } else { Err(p.diags.finish()) }
 }
 
-/// Where the render marker starts, when the text (past a byte-order mark
-/// and whitespace) starts with one. Lines count as the lexer counts them.
+/// Where the render marker starts, when it comes before the first token:
+/// past a byte-order mark, the whitespace the lexer skips and any leading
+/// `//` comments, one of which is the marker. A note written above a
+/// rendering's marker must not turn it into an editable layer. Lines count
+/// as the lexer counts them.
 fn marker_position(text: &str) -> Option<(usize, usize)> {
-    let body = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let rest = body.trim_start();
-    if !rest.starts_with(RENDER_MARKER) {
-        return None;
+    let mut lexer = Lexer::new(text);
+    loop {
+        match lexer.peek()? {
+            ' ' | '\t' | '\r' | '\n' => {
+                lexer.bump();
+            }
+            '/' if lexer.peek_at(1) == Some('/') => {
+                if lexer.src[lexer.pos..].starts_with(RENDER_MARKER) {
+                    return Some((lexer.line, lexer.col));
+                }
+                while lexer.peek().is_some_and(|c| c != '\n' && c != '\r') {
+                    lexer.bump();
+                }
+            }
+            _ => return None,
+        }
     }
-    let lead = body.len() - rest.len();
-    let mut lexer = Lexer { src: body, pos: 0, line: 1, col: 1 };
-    while lexer.pos < lead && lexer.bump().is_some() {}
-    Some((lexer.line, lexer.col))
 }
 
 /// A syntax error was reported; the caller skips to the next declaration.
@@ -1543,9 +1558,7 @@ impl Selection {
         for k in focus.iter().filter(|k| schema.interfaces.contains_key(*k)) {
             also.extend(schema.concrete_kinds(k));
         }
-        for lt in links.iter().filter_map(|l| schema.link_types.get(l)) {
-            also.extend(lt.from.iter().chain(&lt.to).cloned());
-        }
+        also.extend(far_ends(schema, &kinds, &links));
         also.retain(|k| !kinds.contains(k));
         Ok(Selection { all: false, kinds, links, also })
     }
@@ -1578,10 +1591,7 @@ fn add_ancestry(schema: &Schema, kind: &str, out: &mut BTreeSet<String>) {
 fn touching_links(schema: &Schema, kinds: &BTreeSet<String>) -> BTreeSet<String> {
     let mut links = BTreeSet::new();
     for (name, lt) in &schema.link_types {
-        let touches = lt.from.is_empty()
-            || lt.to.is_empty()
-            || lt.from.iter().chain(&lt.to).any(|e| kinds.iter().any(|k| schema.kind_is(k, e)));
-        if touches {
+        if side_touches(schema, &lt.from, kinds) || side_touches(schema, &lt.to, kinds) {
             links.insert(name.clone());
         }
     }
@@ -1594,6 +1604,44 @@ fn touching_links(schema: &Schema, kinds: &BTreeSet<String>) -> BTreeSet<String>
         }
     }
     links
+}
+
+/// Does one side of a link type touch `kinds`: is it empty (any kind), or
+/// does it name an endpoint some kind of `kinds` is (`kind_is`)?
+fn side_touches(schema: &Schema, side: &[String], kinds: &BTreeSet<String>) -> bool {
+    side.is_empty() || side.iter().any(|e| kinds.iter().any(|k| schema.kind_is(k, e)))
+}
+
+/// Kinds at the far end of the included `links`: the `to` side of a link
+/// whose `from` side touches `kinds`, and the `from` side of one whose `to`
+/// side does. An included interface that names a link stands at the near
+/// end of the direction it names (`rel` at `from`, `^rel` or an inverse
+/// name at `to`, a symmetric link at both). Kinds on the same side as the
+/// closure are not far ends.
+fn far_ends(schema: &Schema, kinds: &BTreeSet<String>, links: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut near: BTreeMap<&str, (&LinkType, bool, bool)> = BTreeMap::new();
+    for (name, lt) in links.iter().filter_map(|l| schema.link_types.get_key_value(l)) {
+        let sides = (lt, side_touches(schema, &lt.from, kinds), side_touches(schema, &lt.to, kinds));
+        near.insert(name.as_str(), sides);
+    }
+    for iface in kinds.iter().filter_map(|k| schema.interfaces.get(k)) {
+        for (base, dir) in iface.links.iter().filter_map(|rel| schema.resolve_rel(rel)) {
+            if let Some((_, from, to)) = near.get_mut(base.as_str()) {
+                *from |= matches!(dir, Dir::Out | Dir::Both);
+                *to |= matches!(dir, Dir::In | Dir::Both);
+            }
+        }
+    }
+    let mut far = BTreeSet::new();
+    for (lt, from_near, to_near) in near.into_values() {
+        if from_near {
+            far.extend(lt.to.iter().cloned());
+        }
+        if to_near {
+            far.extend(lt.from.iter().cloned());
+        }
+    }
+    far
 }
 
 fn interface_text(name: &str, iface: &InterfaceType, compact: bool) -> String {

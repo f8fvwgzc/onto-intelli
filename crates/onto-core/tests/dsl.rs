@@ -648,6 +648,29 @@ fn renderings_for_agents_are_refused_as_layers() {
 }
 
 #[test]
+fn a_marker_below_leading_comments_is_still_refused() {
+    let compact = render(&Schema::enterprise(), &RenderOptions { format: Format::Compact, ..full() });
+    for (lead, at) in [
+        ("// copied from an agent\n", (2, 1)),
+        ("\u{feff}// a note\r\n\n  // another\r", (4, 1)),
+        ("  // note\n\t", (2, 2)),
+    ] {
+        let d = diagnostics(&format!("{lead}{}", compact.text));
+        assert_eq!(d.len(), 1, "{lead:?}");
+        assert_eq!((d[0].line, d[0].column), at, "{lead:?}");
+        assert!(d[0].message.contains("render with format full and no kinds to edit"), "{lead:?}: {}", d[0].message);
+    }
+    // Only the comments before the first token count: a layer may mention
+    // the marker further down.
+    assert!(dsl::parse("type a\n// onto render: compact\n").is_ok());
+    assert!(dsl::parse("// onto rendering notes\ntype a\n").is_ok());
+    // Whitespace counts as the lexer counts it: a no-break space is a
+    // character the lexer refuses, not a lead before the marker.
+    let m = messages("\u{a0}// onto render: compact\ntype a\n");
+    assert!(m.contains("unexpected character") && !m.contains("render with format full"), "{m}");
+}
+
+#[test]
 fn every_builtin_composition_round_trips_through_the_language() {
     for names in common::package_combos() {
         let s = common::layered(&names);
@@ -730,6 +753,28 @@ fn compact_and_pruned_renderings_are_smaller_and_marked() {
     assert_eq!(compact, render(&s, &RenderOptions { format: Format::Compact, ..full() }), "byte-stable");
 }
 
+#[test]
+fn compact_keeps_interface_type_and_link_descriptions_but_drops_property_ones() {
+    let s = Schema::from_toml(EVERY_FIELD).unwrap();
+    let full_text = render(&s, &full()).text;
+    let compact = render(&s, &RenderOptions { format: Format::Compact, ..full() }).text;
+    let interface = "interface tracked\n  @description(\"Has an owner.\\nSecond line.\")\n{\n";
+    assert!(full_text.contains(interface), "{full_text}");
+    assert!(compact.contains(interface), "an interface's description is a type description:\n{compact}");
+    assert!(full_text.contains("  owner: string @description(\"Who owns it\")\n"), "{full_text}");
+    assert!(compact.contains("  owner: string\n") && !compact.contains("Who owns it"), "{compact}");
+    for kept in ["@description(\"Base \\\"type\\\" with \\\\ and \\t tab\")", "@description(\"Owner link\")"] {
+        assert!(compact.contains(kept), "compact keeps {kept}:\n{compact}");
+    }
+    for kept in ["@instruction(\"Make one per thing.\\u{1}\")", "@instruction(\"Assert when known.\")"] {
+        assert!(compact.contains(kept), "compact keeps {kept}:\n{compact}");
+    }
+    for dropped in ["@description(\"Code\")", "@label(", "@color(", "@icon(", "@weight("] {
+        assert!(full_text.contains(dropped), "the full render has {dropped}");
+        assert!(!compact.contains(dropped), "compact drops {dropped}:\n{compact}");
+    }
+}
+
 const CLOSURE: &str = r#"
 interface tracked { link owned_by }
 interface other_if { x: string }
@@ -776,6 +821,31 @@ fn the_kinds_closure_holds_exactly_the_related_declarations() {
     let mut keys: Vec<&String> = v.as_object().unwrap().keys().collect();
     keys.sort();
     assert_eq!(keys, ["kinds", "link_types", "omitted", "text", "truncated"]);
+}
+
+#[test]
+fn the_also_referenced_comment_names_only_far_ends_and_implementers() {
+    let mut s = Schema::empty();
+    s.extend_dsl(
+        "interface tracked { link reviewed_by }\n\
+         type ticket\ntype task\ntype person\ntype team\n\
+         type doc implements tracked\ntype memo\ntype reviewer\n\
+         link assigned: ticket | task -> person\n\
+         link reports: team -> ticket | task\n\
+         link reviewed_by: doc | memo -> reviewer\n",
+    )
+    .unwrap();
+    let also = |kinds: &[&str]| {
+        let r = render(&s, &RenderOptions { kinds: strings(kinds), ..full() });
+        r.text.lines().nth(1).unwrap_or_default().to_string()
+    };
+    // task shares a side with ticket on both links: it is not a far end.
+    assert_eq!(also(&["ticket"]), "// also referenced: person, team");
+    // reviewed_by is included only because tracked names it, from its from
+    // side: the far end is reviewer, plus doc as an implementer, never memo.
+    assert_eq!(also(&["tracked"]), "// also referenced: doc, reviewer");
+    // Both sides of a link touch the closure: each is the far end of the other.
+    assert_eq!(also(&["ticket", "person"]), "// also referenced: task, team");
 }
 
 #[test]
