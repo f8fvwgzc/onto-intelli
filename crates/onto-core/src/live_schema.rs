@@ -5599,6 +5599,14 @@ impl Ontology {
         })
     }
 
+    /// The active schema's typed core in the schema language
+    /// ([`crate::dsl::render`], docs/design/TYPED.md section 8.4), for a
+    /// principal with a read role. An unknown focus kind is an error.
+    pub fn schema_render(&self, p: &Principal, options: &crate::dsl::RenderOptions) -> Result<crate::dsl::Rendered> {
+        self.schema_reader(p)?;
+        crate::dsl::render(&self.schema(), options)
+    }
+
     /// Dry run: validate `set`, report its impact, the migration it implies,
     /// its consequences for entailment (as `p` may see the graph), the locks
     /// it touches, likely renames and its risk.

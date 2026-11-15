@@ -342,6 +342,20 @@ fn tools() -> Vec<(&'static str, &'static str, &'static str, Value, bool)> {
             false,
         ),
         (
+            "render_schema",
+            "schema.render",
+            "The schema's typed core (interfaces, object types, link types) as text in the .onto schema language: property types and constraints (! is required), unique tuples, closed types, states, link ends and cardinality, and each type's and link's instruction for agents. To keep your prompt small, pass format=compact and kinds=[the object types your task touches]: you get those types, their ancestors and interfaces, and the links that touch them. Such a rendering is for reading only. If truncated is true, max_bytes cut the text at a declaration and omitted lists what was left out.",
+            obj(
+                json!({
+                    "format": { "type": "string", "enum": ["full", "compact"], "description": "compact (for prompts) drops labels, colours, icons, weights and property descriptions; full (default) prints every field the language covers" },
+                    "kinds": arr("Object types or interfaces to focus on (all when omitted)"),
+                    "max_bytes": { "type": "integer", "description": "Stop at a declaration boundary within this many bytes (default 32768, at most 1048576)" }
+                }),
+                &[],
+            ),
+            false,
+        ),
+        (
             "plan_schema_change",
             "schema.plan",
             "Dry-run a schema change set: validation errors, diff, impact (entities/links affected, breaking or not) and the migrations it still needs. Nothing is written.",
@@ -648,6 +662,7 @@ const PROFILE_TOOLS: &[(&str, &[&str])] = &[
     (
         "authoring",
         &[
+            "render_schema",
             "object_types",
             "draft_ontology",
             "refine_ontology",
@@ -673,6 +688,7 @@ const PROFILE_TOOLS: &[(&str, &[&str])] = &[
     (
         "reasoning",
         &[
+            "render_schema",
             "query_inferred",
             "explain_fact",
             "verify_claims",
@@ -690,6 +706,7 @@ const PROFILE_TOOLS: &[(&str, &[&str])] = &[
     (
         "governance",
         &[
+            "render_schema",
             "list_actions",
             "plan_action",
             "apply_action",
@@ -716,6 +733,7 @@ const PROFILE_TOOLS: &[(&str, &[&str])] = &[
     (
         "retrieval",
         &[
+            "render_schema",
             "find_entities",
             "neighbors",
             "explore_objects",
@@ -780,6 +798,43 @@ fn scenario_refusal(profile: &str, args: &Value) -> Option<String> {
         }
     }
     None
+}
+
+/// A tool result as MCP content: the text and the structured content.
+/// `ask` reads as its answer and the facts it used; `render_schema` as the
+/// rendering itself, verbatim, with only `{kinds, link_types, truncated,
+/// omitted}` as structured content (the rendering is not repeated as escaped
+/// JSON); every other tool as its result, pretty-printed and structured.
+fn tool_content(tool: &str, mut v: Value) -> (String, Value) {
+    match tool {
+        "ask" => {
+            let facts: Vec<String> = v["facts"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| format!("- {s}"))).collect())
+                .unwrap_or_default();
+            let text = format!(
+                "{}{}",
+                v["answer"].as_str().unwrap_or_default(),
+                if facts.is_empty() { String::new() } else { format!("\n\nFacts:\n{}", facts.join("\n")) }
+            );
+            (text, v)
+        }
+        "render_schema" => {
+            let mut take = |key: &str| v.get_mut(key).map(Value::take).unwrap_or(Value::Null);
+            let text = match take("text") {
+                Value::String(t) => t,
+                _ => String::new(),
+            };
+            let structured = json!({
+                "kinds": take("kinds"),
+                "link_types": take("link_types"),
+                "truncated": take("truncated"),
+                "omitted": take("omitted"),
+            });
+            (text, structured)
+        }
+        _ => (serde_json::to_string_pretty(&v).unwrap_or_default(), v),
+    }
 }
 
 /// The names of every tool, in table order.
@@ -975,26 +1030,10 @@ impl McpServer {
                 }
                 match self.intelli.call_traced(&self.principal, action, args, self.ctx.clone()).await.result {
                     Ok(v) => {
-                        let text = if name == "ask" {
-                            let facts: Vec<String> = v["facts"]
-                                .as_array()
-                                .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| format!("- {s}"))).collect())
-                                .unwrap_or_default();
-                            format!(
-                                "{}{}",
-                                v["answer"].as_str().unwrap_or_default(),
-                                if facts.is_empty() {
-                                    String::new()
-                                } else {
-                                    format!("\n\nFacts:\n{}", facts.join("\n"))
-                                }
-                            )
-                        } else {
-                            serde_json::to_string_pretty(&v).unwrap_or_default()
-                        };
+                        let (text, structured) = tool_content(name, v);
                         Self::reply(
                             &id,
-                            json!({ "content": [{ "type": "text", "text": text }], "structuredContent": v, "isError": false }),
+                            json!({ "content": [{ "type": "text", "text": text }], "structuredContent": structured, "isError": false }),
                         )
                     }
                     Err(e) => Self::reply(

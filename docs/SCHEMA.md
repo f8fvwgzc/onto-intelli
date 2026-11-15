@@ -19,6 +19,11 @@ Every change set goes through the same five steps:
 5. **Audited and reversible.** A `schema.change` event records the principal.
    Any version can be read back, compared, restored or undone.
 
+Some declarations bind every write: `date`, typed lists, ranges, `unique`,
+closed types, typed link properties and link cardinality. The user guide is
+[TYPED.md](TYPED.md); it also covers the `.onto` schema language and
+`schema.render`, the pruned rendering for agents.
+
 ## Change sets
 
 ```json
@@ -73,8 +78,8 @@ through the same steps as any other change set
 Properties have a `type`: `string`, `text`, `int`, `float`, `bool`,
 `timestamp` (an integer or any string), `date`, `enum` (one of `values`),
 `list` or `json`. Strings may also have a `pattern` and a `max_length`.
-These declarations come from the typed ontology (docs/design/TYPED.md,
-phase 1). Each is checked when the schema compiles, and a schema that uses
+These declarations come from the typed ontology (user guide:
+[TYPED.md](TYPED.md); design record: docs/design/TYPED.md, phase 1). Each is checked when the schema compiles, and a schema that uses
 any of them raises the store's writer version ([STORAGE.md](STORAGE.md#upgrades-and-rollbacks)):
 
 | On | Field | Meaning |
@@ -532,6 +537,15 @@ migration stay deleted, but their versions remain in `entity.history`.
 - **`config`**: the files are authoritative. Each change to them is recorded
   as a version, and API changes are refused.
 
+`[ontology] extend` lists layers applied in order on top of `schema`:
+`builtin:<package>`, TOML files, and `.onto` files in the schema language
+([TYPED.md](TYPED.md#the-schema-language-onto)). A `.onto` layer holds
+interfaces, object types and link types only. It merges like a TOML layer:
+object types field by field, interfaces and link types replaced by name (a
+link type keeps the `backing` it had). The base `schema` must be built-in or
+TOML: a `.onto` base is refused, because the language has no name or
+version.
+
 ## Governance
 
 ```toml
@@ -600,8 +614,10 @@ Each event records the principal who acted.
 | withdraw | `withdraw_proposal(ctx, id)` | `Withdraw` | `POST …/{id}/withdraw` | `schema.withdraw` | |
 | revise | `revise_proposal(ctx, id, input)` | `Revise` | `POST …/{id}/revise` | `schema.revise` | |
 
-MCP also offers `get_schema` and `plan_schema_change`, so an assistant can
-inspect the schema and dry-run a change before proposing it. Proposing is
+MCP also offers `get_schema`, `render_schema` (the typed core as text, see
+[TYPED.md](TYPED.md#rendering-the-schema-for-people-and-agents)) and
+`plan_schema_change`, so an assistant can inspect the schema and dry-run a
+change before proposing it. Proposing is
 offered even when `[mcp] allow_writes = false`, because a proposal changes
 nothing until a person approves it.
 
@@ -628,6 +644,7 @@ onto schema approve prop_0199f… --comment "ok"
 | | Library (`Ontology`) | gRPC `onto_intelli.v1.SchemaService` | HTTP | Action |
 |---|---|---|---|---|
 | active document | `schema()` | `Get {version: 0}` | `GET /v1/schema` | `schema.get` |
+| typed core as `.onto` text | `schema_render(p, &options)` | `Render` | `POST /v1/call/schema.render` | `schema.render` |
 | status | `schema_status(p)` | `Status` | `GET /v1/schema/status` | `schema.status` |
 | dry run | `schema_plan(p, &set)` | `Plan` | `POST /v1/schema/plan` | `schema.plan` |
 | apply | `schema_apply(ctx, set)` | `Apply` | `POST /v1/schema/apply` | `schema.apply` |
@@ -642,6 +659,10 @@ From the CLI:
 
 ```bash
 onto schema status
+```
+
+```bash
+onto schema render --format compact --kind issue
 ```
 
 ```bash

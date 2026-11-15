@@ -81,6 +81,7 @@ const BUILTIN_ROUTES: &[(&str, &str)] = &[
     ("onto_intelli.v1.AnalyticsService/Export", "export.graph"),
     ("onto_intelli.v1.AnalyticsService/Eval", "eval.run"),
     ("onto_intelli.v1.SchemaService/Get", "schema.get"),
+    ("onto_intelli.v1.SchemaService/Render", "schema.render"),
     ("onto_intelli.v1.SchemaService/Status", "schema.status"),
     ("onto_intelli.v1.SchemaService/Plan", "schema.plan"),
     ("onto_intelli.v1.SchemaService/Apply", "schema.apply"),

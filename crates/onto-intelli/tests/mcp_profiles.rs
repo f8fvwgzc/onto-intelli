@@ -207,6 +207,32 @@ async fn poll_changes_is_a_read_tool_in_governance_catalog_and_retrieval() {
     assert_eq!(call(&authoring, "poll_changes", json!({})).await["error"]["code"], -32602);
 }
 
+#[tokio::test]
+async fn render_schema_is_a_read_tool_in_authoring_reasoning_governance_and_retrieval() {
+    let homes: Vec<&str> =
+        MCP_PROFILES.iter().copied().filter(|p| *p != "full" && profile_offers(p, "render_schema")).collect();
+    assert_eq!(homes, vec!["authoring", "reasoning", "governance", "retrieval"]);
+    let tool = tool_actions().into_iter().find(|t| t.0 == "render_schema").expect("render_schema is a tool");
+    assert_eq!((tool.1, tool.2), ("schema.render", false), "a read of schema.render, never a write");
+    // get_schema is unchanged: the same action, still on the floor.
+    let get = tool_actions().into_iter().find(|t| t.0 == "get_schema").expect("get_schema is a tool");
+    assert_eq!((get.1, get.2), ("schema.get", false));
+    assert!(FLOOR_TOOLS.contains(&"get_schema"));
+
+    let i = demo().await;
+    for profile in ["authoring", "reasoning", "governance", "retrieval"] {
+        let mcp = McpServer::new(i.clone(), agent(), false).with_profile(profile).unwrap();
+        assert!(listed(&mcp).await.contains("render_schema"), "{profile} lists it without allow_writes");
+        let r = call(&mcp, "render_schema", json!({ "format": "compact" })).await;
+        assert_eq!(r["result"]["isError"], false, "{profile}: {r}");
+    }
+    for profile in ["catalog", "evaluation"] {
+        let mcp = McpServer::new(i.clone(), agent(), false).with_profile(profile).unwrap();
+        assert!(!listed(&mcp).await.contains("render_schema"), "{profile} withholds it");
+        assert_eq!(call(&mcp, "render_schema", json!({})).await["error"]["code"], -32602, "{profile}");
+    }
+}
+
 #[test]
 fn profile_precedence_is_cli_then_env_then_config() {
     assert_eq!(choose_profile(None, None, "catalog"), "catalog");

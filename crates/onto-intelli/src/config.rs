@@ -164,7 +164,8 @@ impl EngineConfig {
 pub struct OntologyConfig {
     /// `builtin:enterprise`, `builtin:empty`, or a TOML schema path.
     pub schema: String,
-    /// Extra schema layers applied in order (`builtin:<package>` or a TOML path).
+    /// Extra schema layers applied in order (`builtin:<package>`, a TOML path,
+    /// or a `.onto` path in the schema language, docs/TYPED.md).
     pub extend: Vec<String>,
     pub strict: bool,
     /// `live`: the stored schema is authoritative and file edits are imported

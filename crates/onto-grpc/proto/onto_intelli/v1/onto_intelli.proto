@@ -636,6 +636,23 @@ message SchemaHistoryRequest {
   uint32 limit = 1;
 }
 
+// The typed core (interfaces, object types, link types) in the .onto schema
+// language (docs/TYPED.md). A compact or kinds rendering starts with a
+// `// onto render:` marker line and is for reading, not an editable layer.
+message SchemaRenderRequest {
+  string format = 1;              // full (default: every field) | compact (for agents)
+  repeated string kinds = 2;      // object types or interfaces to focus on; empty = all
+  uint32 max_bytes = 3;           // stop at a declaration boundary; 0 = 32768; at most 1048576
+}
+
+message SchemaRendering {
+  string text = 1;                // the rendering
+  repeated string kinds = 2;      // interfaces and object types declared in text, in order
+  repeated string link_types = 3; // link types declared in text, in order
+  bool truncated = 4;             // max_bytes left declarations out
+  repeated string omitted = 5;    // those declarations: "type ticket", "link assigned_to"
+}
+
 message SchemaAsOfRequest {
   int64 ts = 1;                   // unix ms
   double days_ago = 2;
@@ -697,6 +714,7 @@ message ReviseRequest {
 // migration), versioned, audited and reversible; or proposed and reviewed.
 service SchemaService {
   rpc Get(SchemaVersionRequest) returns (google.protobuf.Struct);
+  rpc Render(SchemaRenderRequest) returns (SchemaRendering);
   rpc Status(google.protobuf.Empty) returns (google.protobuf.Struct);
   rpc Plan(SchemaChangeRequest) returns (google.protobuf.Struct);
   rpc Apply(SchemaChangeRequest) returns (google.protobuf.Struct);

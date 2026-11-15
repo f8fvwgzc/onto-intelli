@@ -165,6 +165,7 @@ enterprise graph and recent arXiv research — see [docs/RESEARCH.md](docs/RESEA
 | **Ontology builder** — connect a database and draft object types backed by its tables (typed properties, keys, titles, states), link types from foreign keys and join tables, and action types; refine it with the LLM, apply or propose it, sync rows into objects and browse them in the Object Explorer ([docs/ONTOLOGY_BUILDER.md](docs/ONTOLOGY_BUILDER.md)) | `onto model draft shop` · `onto model apply shop` · `onto explore order --filter state=paid` |
 | **Live schema as data** — create, change and delete object types, properties, link types, interfaces, action types, rules, metrics and shapes at runtime; every change set is validated, previewed (entities/links affected, breaking or not), migrated explicitly when it breaks data in use, versioned with diffs and point-in-time reads, audited and reversible ([docs/SCHEMA.md](docs/SCHEMA.md)) | `onto schema plan change.toml` · `onto schema apply change.toml` · `onto schema history` · `onto schema revert 2` |
 | **Reasoner with certificates** — derived facts kept apart from stored ones, each with its rule and premises; a certificate per run that the independent checker `onto-cert` accepts or refuses line by line, offline; justifications, provenance, claim verification and slice preservation ([docs/ASSURANCE.md](docs/ASSURANCE.md)) | `onto reason run` · `onto reason certify --out cert` · `onto cert check cert` · `onto reason explain issue:421 escalate_to person:sarah` |
+| **Typed ontology** — declarations that bind every write: `date`, typed lists, ranges, `unique` tuples, closed types, typed link properties and link cardinality, each refusal with a stable check name; schema changes checked against stored data; the `.onto` schema language, and a compact rendering focused on a few kinds for agent prompts ([docs/TYPED.md](docs/TYPED.md)) | `onto schema render --format compact --kind issue` · `extend = ["schema/domain.onto"]` |
 | **Semantic schema plans** — every plan also lists the derived facts a change adds and removes, whether it is conservative, a risk word with reasons, lock violations, deletes that look like renames and the shape results it changes | `onto schema plan change.toml` · `onto lock object_types issue --reason "…"` · `onto do assign item=issue:433 assignee=person:maria --consequences` |
 | **Shapes** (SHACL-style) — `conforms`, `violates` or `undetermined`, never a silent pass; a structural check for authors and agents; shapes induced from data with the counts behind each constraint | `onto shapes validate` · `onto shapes check shapes.toml` · `onto shapes induce part` |
 | **Schema lint** — 19 checks with fixes and stable finding ids; dismiss or accept with a note, never hidden silently | `onto lint` · `onto lint --dismiss <id> --note "…"` |
@@ -238,7 +239,7 @@ What Genie does not offer:
 Tools: `ask`, `search`, `get_entity`, `neighbors`, `find_data`, `join_path`, `trusted_metric`,
 `authority`, `learned_facts`, `find_entities`, `explain_blockers`, `impact`, `dependencies`,
 `critical_path`, `metric`, `history`, `changes`, `experts`, `data_quality`, `what_if`,
-`list_actions`, `plan_action`, `get_schema`, `plan_schema_change`, `propose_schema_change`,
+`list_actions`, `plan_action`, `get_schema`, `render_schema`, `plan_schema_change`, `propose_schema_change`,
 `list_proposals`, `get_proposal`, `draft_ontology`, `refine_ontology`, `advise_ontology`,
 `propose_ontology`, `object_types`, `explore_objects`, `query_inferred`, `explain_fact`,
 `verify_claims`, `check_slice`, `certify_reasoning`, `validate_shapes`, `induce_shape`,
@@ -374,7 +375,8 @@ block and server-side refusal fallback (`fallbacks: "default"`, disable with
   `MemoryService`, `KnowledgeService` ([docs/KNOWLEDGE.md](docs/KNOWLEDGE.md)), `SignalsService`
   ([docs/design/SIGNALS.md](docs/design/SIGNALS.md)),
   `EventService` (incl. client-streaming `Ingest`), `AdminService`;
-* `SchemaService`: the live schema and proposals ([docs/SCHEMA.md](docs/SCHEMA.md));
+* `SchemaService`: the live schema and proposals ([docs/SCHEMA.md](docs/SCHEMA.md)), and `Render`,
+  the typed core as `.onto` text ([docs/TYPED.md](docs/TYPED.md));
 * `AssuranceService`: the reasoner and certificates, shapes, lint, locks, alignment,
   packs and sheet induction ([docs/ASSURANCE.md](docs/ASSURANCE.md));
 * `OntologyBuilderService` and `ObjectService`: the ontology builder and the Object Explorer

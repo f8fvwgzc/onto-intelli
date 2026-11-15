@@ -26,7 +26,7 @@ ingest_queue = 1024           # async ingestion backpressure
 
 [ontology]
 schema = "builtin:enterprise" # or a path to your own schema TOML
-extend = ["builtin:data-catalog", "builtin:code"] # layers: data sources, tables, columns, queries, learned facts; packages, dependencies, owners; add e.g. "schema/custom.toml"
+extend = ["builtin:data-catalog", "builtin:code"] # layers: data sources, tables, columns, queries, learned facts; packages, dependencies, owners; add e.g. "schema/custom.toml" or "schema/domain.onto"
 strict = false                # true: reject unknown kinds/relations/properties
 schema_mode = "live"          # live: stored versions win, file edits import as new versions | config: files win
 

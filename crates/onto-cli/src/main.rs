@@ -486,6 +486,20 @@ enum SchemaCmd {
     Suggest,
     /// Live schema version, mode and governance.
     Status,
+    /// The typed core (interfaces, object types, link types) in the `.onto`
+    /// schema language. A full rendering without --kind is an editable layer.
+    Render {
+        /// full (every field) or compact (for agents; marked, not editable).
+        #[arg(long, default_value = "full", value_parser = ["full", "compact"])]
+        format: String,
+        /// Focus on this object type or interface (repeatable): it, its
+        /// ancestors and interfaces, and the link types that touch them.
+        #[arg(long = "kind", value_name = "KIND")]
+        kinds: Vec<String>,
+        /// Stop at a declaration boundary within this many bytes (default: no limit).
+        #[arg(long, value_name = "N")]
+        max_bytes: Option<usize>,
+    },
     /// Dry run of a change set file (JSON or TOML): diff, impact, migration.
     Plan {
         /// Change set file (`-` reads stdin).
@@ -802,6 +816,14 @@ fn cell(v: &Value) -> String {
         Value::String(s) => s.clone(),
         other => other.to_string(),
     }
+}
+
+/// `onto schema render` options: the library's defaults, so no byte limit
+/// unless `--max-bytes` gives one (docs/design/TYPED.md section 8.4).
+fn render_options(format: &str, kinds: &[String], max_bytes: Option<usize>) -> onto_intelli::core::dsl::RenderOptions {
+    use onto_intelli::core::dsl::Format;
+    let format = if format == "compact" { Format::Compact } else { Format::Full };
+    onto_intelli::core::dsl::RenderOptions { format, kinds: kinds.to_vec(), max_bytes }
 }
 
 /// A change set from a JSON or TOML file (`-`: JSON on stdin).
@@ -2295,6 +2317,31 @@ async fn run(cli: Cli, st: &Style) -> Result<()> {
                     }
                 }
                 SchemaCmd::Status => print_json(&be.call("schema.status", json!({})).await?),
+                SchemaCmd::Render { format, kinds, max_bytes } => {
+                    // Rendered here from the live document, so the CLI has no
+                    // byte limit by default (the action's is 32 KiB).
+                    let mut doc = be.call("schema.get", json!({})).await?;
+                    if let Some(m) = doc.as_object_mut() {
+                        m.remove("schema_version");
+                    }
+                    let schema = onto_intelli::Schema::from_json(doc)?;
+                    let r = onto_intelli::core::dsl::render(&schema, &render_options(format, kinds, *max_bytes))?;
+                    if *as_json {
+                        print_json(&serde_json::to_value(&r)?)
+                    } else {
+                        print!("{}", r.text);
+                        if r.truncated {
+                            eprintln!(
+                                "{}",
+                                st.dim(&format!(
+                                    "truncated by --max-bytes: {} left out ({})",
+                                    n_of(r.omitted.len() as u64, "declaration"),
+                                    r.omitted.join(", ")
+                                ))
+                            );
+                        }
+                    }
+                }
                 SchemaCmd::Plan { file } => {
                     let plan = be.call("schema.plan", read_change_set(file)?).await?;
                     if *as_json { print_json(&plan) } else { print_plan(st, &plan) }
@@ -3543,6 +3590,42 @@ mod tests {
         // Internal errors carry no prefix and keep the message as sent.
         let body = json!({ "error": { "code": "internal", "message": "storage: boom" } });
         assert_eq!(super::remote_error(&body).to_string(), "storage: boom");
+    }
+
+    /// The `onto schema render` arguments, parsed from `args`.
+    fn render_args(args: &[&str]) -> Option<(String, Vec<String>, Option<usize>)> {
+        use clap::Parser;
+        let cli = super::Cli::try_parse_from(["onto", "schema", "render"].iter().chain(args)).ok()?;
+        match cli.command {
+            super::Command::Schema { sub: Some(super::SchemaCmd::Render { format, kinds, max_bytes }), .. } => {
+                Some((format, kinds, max_bytes))
+            }
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn schema_render_takes_a_format_repeated_kinds_and_a_byte_bound() {
+        let (format, kinds, max_bytes) =
+            render_args(&["--format", "compact", "--kind", "issue", "--kind", "task", "--max-bytes", "4096"])
+                .expect("parses");
+        assert_eq!(format, "compact");
+        assert_eq!(kinds, ["issue", "task"]);
+        assert_eq!(max_bytes, Some(4096));
+        let opts = super::render_options(&format, &kinds, max_bytes);
+        assert_eq!(opts.format, onto_intelli::core::dsl::Format::Compact);
+        assert_eq!(opts.kinds, ["issue", "task"]);
+        assert_eq!(opts.max_bytes, Some(4096));
+    }
+
+    #[test]
+    fn schema_render_defaults_to_full_with_no_byte_limit() {
+        let (format, kinds, max_bytes) = render_args(&[]).expect("parses");
+        assert_eq!((format.as_str(), kinds.len(), max_bytes), ("full", 0, None));
+        let opts = super::render_options(&format, &kinds, max_bytes);
+        assert_eq!(opts, onto_intelli::core::dsl::RenderOptions::default(), "the library's defaults");
+        assert!(render_args(&["--format", "terse"]).is_none(), "an unknown format is refused");
+        assert!(render_args(&["--max-bytes", "-1"]).is_none(), "a negative bound is refused");
     }
 
     #[test]

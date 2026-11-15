@@ -1194,8 +1194,8 @@ into `onto mcp --profile reasoning` (no write tools) and `onto mcp --profile
 full` returned instructions that end with:
 
 ```text
-Tool profile: reasoning (16 of 51 tools offered, 35 withheld by the profile; set [mcp] profile, ONTO_MCP_PROFILE or onto mcp --profile to change it).
-Tool profile: full (48 of 51 tools offered, 0 withheld by the profile, 3 write tools hidden by allow_writes = false; set [mcp] profile, ONTO_MCP_PROFILE or onto mcp --profile to change it).
+Tool profile: reasoning (17 of 56 tools offered, 39 withheld by the profile; set [mcp] profile, ONTO_MCP_PROFILE or onto mcp --profile to change it).
+Tool profile: full (53 of 56 tools offered, 0 withheld by the profile, 3 write tools hidden by allow_writes = false; set [mcp] profile, ONTO_MCP_PROFILE or onto mcp --profile to change it).
 ```
 
 The tools `tools/list` returned under each profile in those runs (with
@@ -1203,13 +1203,17 @@ The tools `tools/list` returned under each profile in those runs (with
 
 | Profile | Tools |
 |---|---|
-| `full` (48) | `ask search get_entity neighbors find_data join_path trusted_metric authority learned_facts find_entities explain_blockers impact dependencies critical_path metric history changes experts data_quality what_if list_actions plan_action get_schema plan_schema_change propose_schema_change draft_ontology refine_ontology advise_ontology propose_ontology object_types explore_objects list_proposals get_proposal query_inferred explain_fact verify_claims check_slice certify_reasoning validate_shapes induce_shape check_shapes lint_schema list_packs show_pack plan_pack install_pack align_schema induce_sheet` |
-| `reasoning` (16) | `ask search get_entity neighbors find_entities explain_blockers impact dependencies critical_path what_if get_schema query_inferred explain_fact verify_claims check_slice certify_reasoning` |
-| `governance` (19) | `ask search get_entity history changes data_quality list_actions plan_action get_schema plan_schema_change propose_schema_change list_proposals get_proposal verify_claims certify_reasoning validate_shapes lint_schema plan_pack install_pack` |
-| `authoring` (23) | `ask search get_entity get_schema plan_schema_change propose_schema_change draft_ontology refine_ontology advise_ontology propose_ontology object_types list_proposals get_proposal validate_shapes induce_shape check_shapes lint_schema list_packs show_pack plan_pack install_pack align_schema induce_sheet` |
-| `catalog` (17) | `ask search get_entity neighbors find_data join_path trusted_metric authority learned_facts find_entities metric history changes experts get_schema object_types explore_objects` |
-| `retrieval` (17) | `ask search get_entity neighbors find_data trusted_metric find_entities metric history changes experts get_schema object_types explore_objects query_inferred explain_fact check_slice` |
+| `full` (53) | `ask search get_entity neighbors find_data join_path trusted_metric authority learned_facts find_entities explain_blockers impact dependencies critical_path metric history changes poll_changes list_automations automation_runs test_automation experts data_quality what_if list_actions plan_action get_schema render_schema plan_schema_change propose_schema_change draft_ontology refine_ontology advise_ontology propose_ontology object_types explore_objects list_proposals get_proposal query_inferred explain_fact verify_claims check_slice certify_reasoning validate_shapes induce_shape check_shapes lint_schema list_packs show_pack plan_pack install_pack align_schema induce_sheet` |
+| `reasoning` (17) | `ask search get_entity neighbors find_entities explain_blockers impact dependencies critical_path what_if get_schema render_schema query_inferred explain_fact verify_claims check_slice certify_reasoning` |
+| `governance` (24) | `ask search get_entity history changes poll_changes list_automations automation_runs test_automation data_quality list_actions plan_action get_schema render_schema plan_schema_change propose_schema_change list_proposals get_proposal verify_claims certify_reasoning validate_shapes lint_schema plan_pack install_pack` |
+| `authoring` (25) | `ask search get_entity test_automation get_schema render_schema plan_schema_change propose_schema_change draft_ontology refine_ontology advise_ontology propose_ontology object_types list_proposals get_proposal validate_shapes induce_shape check_shapes lint_schema list_packs show_pack plan_pack install_pack align_schema induce_sheet` |
+| `catalog` (18) | `ask search get_entity neighbors find_data join_path trusted_metric authority learned_facts find_entities metric history changes poll_changes experts get_schema object_types explore_objects` |
+| `retrieval` (19) | `ask search get_entity neighbors find_data trusted_metric find_entities metric history changes poll_changes experts get_schema render_schema object_types explore_objects query_inferred explain_fact check_slice` |
 | `evaluation` (14) | `ask search get_entity metric data_quality what_if get_schema query_inferred explain_fact verify_claims check_slice certify_reasoning validate_shapes lint_schema` |
+
+`render_schema`, in the authoring, reasoning, governance and retrieval
+profiles, returns the schema's typed core as `.onto` text; `format: compact`
+and a few `kinds` keep it small ([TYPED.md](TYPED.md#rendering-the-schema-for-people-and-agents)).
 
 An unknown profile refuses to start:
 

@@ -261,6 +261,11 @@ pub const ACTIONS: &[ActionInfo] = &[
     a("export.graph", false, "Export as Mermaid, Turtle (RDF/OWL + PROV-O) or JSON. Input: {format, start?, depth?}."),
     a("eval.run", false, "Run competency questions and report pass rate, tokens, latency. Input: {cases? | toml?}."),
     a("schema.get", false, "The active ontology schema document (or one version's: {version?})."),
+    a(
+        "schema.render",
+        false,
+        "The active schema's typed core (interfaces, object types, link types) in the .onto schema language; compact and kinds keep it small for agents (marked, not an editable layer). Input: {format?: full|compact, kinds?, max_bytes? (default 32768, at most 1048576)}.",
+    ),
     a("schema.status", false, "Live schema status: version, mode, counts, governance, import problems."),
     a(
         "schema.plan",
@@ -1351,6 +1356,10 @@ impl Intelli {
                 }
             }
             "schema.status" => to_json(&onto.schema_status(p)?),
+            "schema.render" => {
+                let i: RenderIn = parse(action, input)?;
+                to_json(&onto.schema_render(p, &i.options()?)?)
+            }
             "schema.plan" => {
                 let set: SchemaChangeSet = parse(action, input)?;
                 to_json(&onto.schema_plan(p, &set)?)
@@ -1823,6 +1832,39 @@ struct NameIn {
 struct VersionOptIn {
     #[serde(default)]
     version: Option<u64>,
+}
+
+/// The byte bound of a `schema.render` call that gives none: 32 KiB on the
+/// action and MCP surfaces (docs/design/TYPED.md section 8.4).
+pub const RENDER_DEFAULT_MAX_BYTES: usize = 32 * 1024;
+
+/// The largest `max_bytes` a `schema.render` call may ask for: the schema
+/// language's input limit, past which a rendering could not be read back.
+pub const RENDER_MAX_BYTES: usize = onto_core::dsl::MAX_INPUT_BYTES;
+
+/// `schema.render` input.
+#[derive(Deserialize, Default)]
+struct RenderIn {
+    #[serde(default)]
+    format: onto_core::dsl::Format,
+    #[serde(default, deserialize_with = "one_or_many")]
+    kinds: Vec<String>,
+    #[serde(default)]
+    max_bytes: Option<usize>,
+}
+
+impl RenderIn {
+    /// The render options: [`RENDER_DEFAULT_MAX_BYTES`] when no bound is
+    /// given, and a given bound between 1 and [`RENDER_MAX_BYTES`].
+    fn options(self) -> Result<onto_core::dsl::RenderOptions> {
+        let max_bytes = self.max_bytes.unwrap_or(RENDER_DEFAULT_MAX_BYTES);
+        if !(1..=RENDER_MAX_BYTES).contains(&max_bytes) {
+            return Err(Error::invalid(format!(
+                "schema.render: max_bytes must be between 1 and {RENDER_MAX_BYTES}, not {max_bytes}"
+            )));
+        }
+        Ok(onto_core::dsl::RenderOptions { format: self.format, kinds: self.kinds, max_bytes: Some(max_bytes) })
+    }
 }
 
 #[derive(Deserialize)]

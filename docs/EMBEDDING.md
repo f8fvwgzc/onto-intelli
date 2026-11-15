@@ -123,6 +123,7 @@ approve_roles = ["approver"]
 | Need | Library (`Ontology`) | gRPC `onto_intelli.v1.SchemaService` | HTTP | Action |
 |---|---|---|---|---|
 | read the schema (entity kinds, link types, actions) | `schema()` | `Get` | `GET /v1/schema` | `schema.get` |
+| the typed core as `.onto` text, compact or focused for prompts ([TYPED.md](TYPED.md)) | `schema_render` | `Render` | `POST /v1/call/schema.render` | `schema.render` (MCP `render_schema`) |
 | version, mode, governance | `schema_status` | `Status` | `GET /v1/schema/status` | `schema.status` |
 | dry run with impact | `schema_plan` | `Plan` | `POST /v1/schema/plan` | `schema.plan` |
 | apply directly (apply roles) | `schema_apply` | `Apply` | `POST /v1/schema/apply` | `schema.apply` |
@@ -228,7 +229,7 @@ connect_timeout_secs = 10
 
 [ontology]
 schema = "builtin:enterprise"
-extend = []                     # builtin:<package> or TOML files
+extend = []                     # builtin:<package>, TOML or .onto files
 schema_mode = "live"            # live | config
 strict = false
 
