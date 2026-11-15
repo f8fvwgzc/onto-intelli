@@ -1681,6 +1681,9 @@ struct Fix {
     retype: Option<String>,
     state: Option<String>,
     set: Map<String, Value>,
+    /// Properties a rename moved a stored value into, each with the name
+    /// it was stored under.
+    moved: BTreeMap<String, String>,
 }
 
 /// Everything the planner works out for one change set.
@@ -1801,6 +1804,68 @@ fn kind_matches(base: &Schema, new: &Schema, kind: &str, selector: Option<&str>)
     }
 }
 
+/// Add `error` to a plan's errors unless it is already there.
+fn push_error(errors: &mut Vec<String>, error: Option<String>) {
+    if let Some(e) = error
+        && !errors.contains(&e)
+    {
+        errors.push(e);
+    }
+}
+
+/// The plan error for a `set_default` that writes `value` into `kind.prop`
+/// when that kind's definition refuses it. Migrations are replayed without
+/// the typed rules (docs/design/TYPED.md D6), so the plan judges the value
+/// against every kind it lands in, not only the selector's: a supertype or
+/// an interface selector reaches subtypes whose definitions are stricter.
+fn default_misfit(new: &Schema, kind: &str, prop: &str, value: &Value) -> Option<String> {
+    let def = new.prop_def(kind, prop)?;
+    (!def.accepts(value)).then(|| format!("set_default: {value} does not fit {kind}.{prop} ({})", def.expected()))
+}
+
+/// A stored value moved by a migration: the entity it was stored on, the
+/// value, and whether the definition it was stored under refused it too
+/// (it was stored before that rule).
+type MovedValue<'g> = (&'g Entity, Value, bool);
+
+/// Stored values that the retypes and renames among `fixes` move under a
+/// definition of the new schema that refuses them, grouped by (stored
+/// kind, target kind, target property). A retype or a kind rename moves
+/// every value of the entity; a property rename moves one.
+fn moved_misfits<'g>(
+    base: &Schema,
+    new: &Schema,
+    g: &'g Graph,
+    fixes: &BTreeMap<Id, Fix>,
+) -> BTreeMap<(String, String, String), Vec<MovedValue<'g>>> {
+    let mut out: BTreeMap<(String, String, String), Vec<MovedValue<'g>>> = BTreeMap::new();
+    for (id, f) in fixes {
+        let Some(e) = g.get(id).filter(|_| !f.delete) else { continue };
+        let kind = f.retype.as_deref().unwrap_or(&e.kind);
+        let moved: Vec<&String> = if f.retype.is_some() {
+            e.props.keys().filter(|k| !f.set.contains_key(*k)).chain(f.set.keys()).collect()
+        } else {
+            f.moved.keys().collect()
+        };
+        for prop in moved {
+            let Some(value) = f.set.get(prop).or_else(|| e.props.get(prop)).filter(|v| !v.is_null()) else {
+                continue;
+            };
+            if new.prop_def(kind, prop).is_none_or(|d| d.accepts(value)) {
+                continue;
+            }
+            let stored_as = f.moved.get(prop).unwrap_or(prop);
+            let stored_before = base.prop_def(&e.kind, stored_as).is_some_and(|d| !d.accepts(value));
+            out.entry((e.kind.clone(), kind.to_string(), prop.clone())).or_default().push((
+                e,
+                value.clone(),
+                stored_before,
+            ));
+        }
+    }
+    out
+}
+
 /// Best-effort conversion of `v` to fit `def`.
 fn convert(def: &PropertyDef, v: &Value) -> Option<Value> {
     let s = match v {
@@ -1901,12 +1966,9 @@ pub(crate) fn plan(base: &Schema, base_version: u64, g: &Graph, set: &SchemaChan
                     }
                 }
             }
+            // Judged again per kind it lands in, once the issues are known.
             Migration::SetDefault { kind: Some(k), property: Some(p), value } => {
-                if let Some(def) = new.prop_def(k, p)
-                    && !def.accepts(value)
-                {
-                    plan.errors.push(format!("set_default: {value} does not fit {k}.{p} ({})", def.expected()));
-                }
+                push_error(&mut plan.errors, default_misfit(&new, k, p, value));
             }
             Migration::SetDefault { property: None, .. }
             | Migration::Convert { property: None, .. }
@@ -2173,6 +2235,7 @@ pub(crate) fn plan(base: &Schema, base_version: u64, g: &Graph, set: &SchemaChan
                 });
                 match resolver.map(|mg| &mg.m) {
                     Some(Migration::SetDefault { value, .. }) => {
+                        push_error(&mut plan.errors, default_misfit(&new, kind, prop, value));
                         for e in ents {
                             fixes.entry(e.id.clone()).or_default().set.insert(prop.clone(), value.clone());
                         }
@@ -2224,6 +2287,7 @@ pub(crate) fn plan(base: &Schema, base_version: u64, g: &Graph, set: &SchemaChan
                 });
                 match fill {
                     Some(v) => {
+                        push_error(&mut plan.errors, default_misfit(&new, kind, prop, &v));
                         for e in ents {
                             fixes.entry(e.id.clone()).or_default().set.insert(prop.clone(), v.clone());
                         }
@@ -2334,6 +2398,7 @@ pub(crate) fn plan(base: &Schema, base_version: u64, g: &Graph, set: &SchemaChan
                             let f = fixes.entry(e.id.clone()).or_default();
                             f.set.insert(from.clone(), Value::Null);
                             f.set.insert(to.clone(), v.clone());
+                            f.moved.insert(to.clone(), from.clone());
                             n += 1;
                         }
                     }
@@ -2377,6 +2442,64 @@ pub(crate) fn plan(base: &Schema, base_version: u64, g: &Graph, set: &SchemaChan
                 }
             }
             _ => {}
+        }
+    }
+
+    // Stored values that a retype or a rename moves under a definition that
+    // refuses them. The stage replays the move without the typed rules (D6),
+    // so the plan is where they are judged: they resolve like values that no
+    // longer fit; unresolved, a move that breaks the value needs a migration,
+    // and a value stored before its rule moves on with a warning.
+    let mut moved_used: HashSet<usize> = HashSet::new();
+    let misfits = moved_misfits(base, &new, g, &fixes);
+    for ((from, kind, prop), moves) in misfits {
+        let def = new.prop_def(&kind, &prop);
+        let expected = def.map(PropertyDef::expected).unwrap_or_default();
+        let resolver = migs.iter().position(|mg| match &mg.m {
+            Migration::SetDefault { kind: k, property: p, .. }
+            | Migration::Convert { kind: k, property: p }
+            | Migration::DropValues { kind: k, property: p } => {
+                p.as_deref() == Some(prop.as_str())
+                    && (kind_matches(base, &new, &kind, k.as_deref()) || kind_matches(base, &new, &from, k.as_deref()))
+            }
+            _ => false,
+        });
+        if let Some(i) = resolver {
+            moved_used.insert(i);
+            let m = &migs[i].m;
+            if let Migration::SetDefault { value, .. } = m {
+                push_error(&mut plan.errors, default_misfit(&new, &kind, &prop, value));
+            }
+            let mut dropped = 0;
+            for (e, v, _) in &moves {
+                let fixed = match m {
+                    Migration::SetDefault { value, .. } => Some(value.clone()),
+                    Migration::Convert { .. } => def.and_then(|d| convert(d, v)),
+                    _ => Some(Value::Null),
+                };
+                dropped += usize::from(fixed.is_none());
+                fixes.entry(e.id.clone()).or_default().set.insert(prop.clone(), fixed.unwrap_or(Value::Null));
+            }
+            if dropped > 0 {
+                warnings
+                    .push(format!("convert {kind}.{prop}: {dropped} values could not be converted and are dropped"));
+            }
+            continue;
+        }
+        let legacy = moves.iter().filter(|(_, _, stored_before)| *stored_before).count();
+        let broken = moves.len() - legacy;
+        if broken > 0 {
+            breaking = true;
+            let reason = format!("{broken} {from} entities move values into {kind}.{prop} that are not {expected}");
+            let at = attribute(Some(&kind), Some(&prop), None).or_else(|| attribute(Some(&from), None, None));
+            add_reason(&mut impacts, at, reason.clone());
+            needs.push(format!("{reason}: add set_default, convert or drop_values"));
+        }
+        if legacy > 0 {
+            warnings.push(format!(
+                "{legacy} {from} entities move values into {kind}.{prop} that are not {expected}; they were stored \
+                 before that rule and move unjudged (set_default, convert or drop_values would fix them)"
+            ));
         }
     }
 
@@ -2494,7 +2617,7 @@ pub(crate) fn plan(base: &Schema, base_version: u64, g: &Graph, set: &SchemaChan
     summary.mutations = mutations.len();
 
     // Unused migrations are worth a warning: they usually mean a typo.
-    for mg in &migs {
+    for (idx, mg) in migs.iter().enumerate() {
         let used = match &mg.m {
             Migration::Acknowledge { .. } => true,
             Migration::DeleteEntities { kind } | Migration::Retype { kind, .. } => {
@@ -2515,7 +2638,7 @@ pub(crate) fn plan(base: &Schema, base_version: u64, g: &Graph, set: &SchemaChan
                 rel.as_ref().is_some_and(|r| link_issues.keys().any(|(rr, _)| rr == r))
             }
         };
-        if !used {
+        if !used && !moved_used.contains(&idx) {
             warnings.push(format!(
                 "migration {} matches no affected data",
                 serde_json::to_string(&mg.m).unwrap_or_default()

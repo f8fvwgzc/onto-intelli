@@ -161,7 +161,11 @@ Upgrade every replica before the first typed declaration. To roll back:
    keeps every value), so the head schema uses none of them. An older build
    cannot read a head version that still holds a `date` property at all.
    Reject the open proposals that declare typed fields too: an older build
-   would approve them without those fields.
+   would approve them without those fields. Stored history stays as it is:
+   the older build cannot read a schema version, or a proposal of any
+   status, whose documents hold a `date` type. There, only the versions
+   after the declarations were removed can be read, diffed, reverted or
+   undone, and those proposals cannot be loaded.
 2. As the operator, run `UPDATE <tenant schema>.head SET min_writer = 1;`
    (for example `UPDATE onto_acme.head SET min_writer = 1;`). This step is
    deliberately manual. `MemoryStore::set_min_writer` does the same for an

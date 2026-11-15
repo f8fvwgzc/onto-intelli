@@ -370,9 +370,161 @@ fn replays_move_values_stored_before_a_range_was_declared() {
         { "op": "rename_property", "object_type": "service", "from": "replicas", "to": "instances" } ] }));
     let plan = o.schema_plan(&admin(), &rename).unwrap();
     assert!(plan.applicable(), "{plan:?}");
+    // The plan says what moves unjudged.
+    assert!(
+        plan.warnings.iter().any(|w| w.starts_with(
+            "2 service entities move values into service.instances that are not int of at least 1; they were stored before that rule"
+        )),
+        "{:?}",
+        plan.warnings
+    );
     o.schema_apply(&ctx(), rename).unwrap();
     assert_eq!(o.get(&admin(), "service:a").unwrap().props.get("instances"), Some(&json!(-5)));
     assert_eq!(o.get(&admin(), "service:keep").unwrap().props.get("instances"), Some(&json!(-5)));
+}
+
+/// `fleet` and the interface `sized` declare `replicas`; `pool` extends
+/// `fleet`, implements `sized`, and its object `pool:a` holds `-5`.
+fn fleet_world() -> Ontology {
+    let mut s = Schema::enterprise();
+    s.extend_toml(
+        "[interfaces.sized]\nproperties.replicas = { type = 'int' }\n\
+         [object_types.fleet]\nproperties.replicas = { type = 'int' }\n\
+         [object_types.pool]\nextends = 'fleet'\nimplements = ['sized']\n",
+    )
+    .unwrap();
+    let o = Ontology::in_memory(s);
+    o.upsert(&ctx(), EntityInput::new("pool", "a", "A").prop("replicas", -5)).unwrap();
+    o
+}
+
+fn prop_of(o: &Ontology, id: &str, prop: &str) -> Option<Value> {
+    o.get(&admin(), id).unwrap().props.get(prop).cloned()
+}
+
+#[test]
+fn set_default_is_judged_against_every_kind_it_lands_in() {
+    // A supertype or an interface selector reaches a subtype whose
+    // definition is stricter than the selector's.
+    for selector in ["fleet", "sized"] {
+        let o = fleet_world();
+        let ranged = |value: i64| {
+            set(json!({ "changes": [ { "op": "put_property", "object_type": "pool", "name": "replicas",
+                "def": { "type": "int", "min": 1 } } ],
+                "migrations": [ { "action": "set_default", "kind": selector, "property": "replicas", "value": value } ] }))
+        };
+        let plan = o.schema_plan(&admin(), &ranged(-9)).unwrap();
+        assert!(!plan.valid, "{selector}: {plan:?}");
+        assert_eq!(plan.errors, vec!["set_default: -9 does not fit pool.replicas (int of at least 1)"], "{selector}");
+        assert!(o.schema_apply(&ctx(), ranged(-9)).is_err(), "{selector}");
+        assert_eq!(prop_of(&o, "pool:a", "replicas"), Some(json!(-5)), "{selector}");
+        o.schema_apply(&ctx(), ranged(2)).unwrap();
+        assert_eq!(prop_of(&o, "pool:a", "replicas"), Some(json!(2)), "{selector}");
+    }
+    // The same holds for a default that fills a newly required property.
+    let o = fleet_world();
+    let required = set(json!({ "changes": [ { "op": "put_property", "object_type": "pool", "name": "size",
+        "def": { "type": "int", "min": 1, "required": true } } ],
+        "migrations": [ { "action": "set_default", "kind": "fleet", "property": "size", "value": 0 } ] }));
+    let plan = o.schema_plan(&admin(), &required).unwrap();
+    assert_eq!(plan.errors, vec!["set_default: 0 does not fit pool.size (int of at least 1)"], "{plan:?}");
+}
+
+#[test]
+fn retyping_into_a_stricter_kind_needs_a_migration_for_the_values_it_breaks() {
+    let world = || {
+        let mut s = Schema::enterprise();
+        s.extend_toml(
+            "[object_types.old_pool]\nproperties.replicas = { type = 'int' }\n\
+             [object_types.new_pool]\nproperties.replicas = { type = 'int', min = 1 }\n",
+        )
+        .unwrap();
+        let o = Ontology::in_memory(s);
+        o.upsert(&ctx(), EntityInput::new("old_pool", "a", "A").prop("replicas", -5)).unwrap();
+        o.upsert(&ctx(), EntityInput::new("old_pool", "b", "B").prop("replicas", 4)).unwrap();
+        o
+    };
+    let retype = |fix: Option<Value>| {
+        let migrations: Vec<Value> = [json!({ "action": "retype", "to": "new_pool" })].into_iter().chain(fix).collect();
+        set(json!({ "changes": [ { "op": "delete_object_type", "name": "old_pool", "migrations": migrations } ] }))
+    };
+    let o = world();
+    let plan = o.schema_plan(&admin(), &retype(None)).unwrap();
+    assert!(plan.valid && !plan.applicable(), "{plan:?}");
+    assert_eq!(
+        plan.needs_migration,
+        vec![
+            "1 old_pool entities move values into new_pool.replicas that are not int of at least 1: \
+             add set_default, convert or drop_values"
+        ]
+    );
+    assert!(o.schema_apply(&ctx(), retype(None)).is_err());
+    assert_eq!(prop_of(&o, "old_pool:a", "replicas"), Some(json!(-5)));
+    // A default that does not fit the target kind is refused as well.
+    let unfit = retype(Some(json!({ "action": "set_default", "property": "replicas", "value": 0 })));
+    let plan = o.schema_plan(&admin(), &unfit).unwrap();
+    assert_eq!(plan.errors, vec!["set_default: 0 does not fit new_pool.replicas (int of at least 1)"]);
+    // A default attached to the change (its kind is the deleted type) resolves them...
+    let plan =
+        o.schema_apply(&ctx(), retype(Some(json!({ "action": "set_default", "property": "replicas", "value": 1 }))));
+    assert!(plan.unwrap().plan.warnings.iter().all(|w| !w.contains("matches no affected data")));
+    assert_eq!(prop_of(&o, "new_pool:a", "replicas"), Some(json!(1)));
+    assert_eq!(prop_of(&o, "new_pool:b", "replicas"), Some(json!(4)), "values that fit move as they are");
+    // ...and so does drop_values on the target kind.
+    let o = world();
+    o.schema_apply(
+        &ctx(),
+        retype(Some(json!({ "action": "drop_values", "kind": "new_pool", "property": "replicas" }))),
+    )
+    .unwrap();
+    assert_eq!((prop_of(&o, "new_pool:a", "replicas"), prop_of(&o, "new_pool:b", "replicas")), (None, Some(json!(4))));
+}
+
+#[test]
+fn renames_judge_the_values_they_move_under_the_new_definition() {
+    // A kind rename carries values stored before a range was declared:
+    // they move unjudged (D6), and the plan says so.
+    let pool = |key: &str, replicas: i64| Entity {
+        kind: "pool".into(),
+        id: format!("pool:{key}"),
+        ..stored_service(key, Some(replicas))
+    };
+    let mut s = Schema::enterprise();
+    s.extend_toml("[object_types.pool]\nproperties.replicas = { type = 'int', min = 1 }\n").unwrap();
+    let store = Arc::new(Seeded(MemoryStore::default(), vec![pool("a", -5), pool("b", 3)]));
+    let o = Ontology::open(s, store, OntologyOptions::default()).unwrap();
+    let rename = set(json!({ "changes": [ { "op": "rename_object_type", "from": "pool", "to": "fleet" } ] }));
+    let plan = o.schema_plan(&admin(), &rename).unwrap();
+    assert!(plan.applicable(), "{plan:?}");
+    assert!(
+        plan.warnings.iter().any(|w| w.starts_with(
+            "1 pool entities move values into fleet.replicas that are not int of at least 1; they were stored before that rule"
+        )),
+        "{:?}",
+        plan.warnings
+    );
+    o.schema_apply(&ctx(), rename).unwrap();
+    assert_eq!(prop_of(&o, "fleet:a", "replicas"), Some(json!(-5)));
+    // A property renamed into a stricter definition breaks values that fit
+    // where they were stored: those need a migration.
+    let o = Ontology::in_memory({
+        let mut s = Schema::enterprise();
+        s.extend_toml("[object_types.pool]\nproperties.replicas = { type = 'int' }\n").unwrap();
+        s
+    });
+    o.upsert(&ctx(), EntityInput::new("pool", "a", "A").prop("replicas", -5)).unwrap();
+    let stricter = set(json!({ "changes": [
+        { "op": "rename_property", "object_type": "pool", "from": "replicas", "to": "instances" },
+        { "op": "put_property", "object_type": "pool", "name": "instances", "def": { "type": "int", "min": 1 } } ] }));
+    let plan = o.schema_plan(&admin(), &stricter).unwrap();
+    assert_eq!(
+        plan.needs_migration,
+        vec![
+            "1 pool entities move values into pool.instances that are not int of at least 1: \
+             add set_default, convert or drop_values"
+        ],
+        "{plan:?}"
+    );
 }
 
 // ── the writer fence (D8) ────────────────────────────────────────────────

@@ -169,14 +169,22 @@ impl PropertyDef {
     /// (`values`, `pattern`, `max_length`, `min` and `max` describe each
     /// element) and none may be `null`.
     pub fn accepts(&self, value: &Value) -> bool {
+        self.judge(value, true)
+    }
+
+    /// [`accepts`](Self::accepts), with the typed ontology's rules (`date`,
+    /// `items`, `min`, `max`) applied when `typed`, or only the checks that
+    /// existed before them when not. Nothing is cloned: replays run this
+    /// for every value under the graph write lock.
+    fn judge(&self, value: &Value, typed: bool) -> bool {
         if value.is_null() {
             return true;
         }
-        match self.element_type() {
+        match self.element_type().filter(|_| typed) {
             Some(items) => {
-                value.as_array().is_some_and(|list| list.iter().all(|v| !v.is_null() && self.fits(items, v)))
+                value.as_array().is_some_and(|list| list.iter().all(|v| !v.is_null() && self.fits(items, v, true)))
             }
-            None => self.fits(self.ty, value),
+            None => self.fits(self.ty, value, typed),
         }
     }
 
@@ -186,8 +194,10 @@ impl PropertyDef {
     }
 
     /// Does a non-null `value` fit type `ty` under this definition's
-    /// `values`, `pattern`, `max_length`, `min` and `max`?
-    fn fits(&self, ty: PropType, value: &Value) -> bool {
+    /// `values`, `pattern`, `max_length`, and, when `typed`, `min`, `max`
+    /// and the calendar-day rule of `date`? Untyped, any value fits a
+    /// `date` past the string checks: no rule existed for it before.
+    fn fits(&self, ty: PropType, value: &Value, typed: bool) -> bool {
         if let Some(s) = value.as_str() {
             if self.max_length.is_some_and(|m| s.chars().count() > m) {
                 return false;
@@ -198,7 +208,7 @@ impl PropertyDef {
                 return false;
             }
         }
-        if value.is_number() && !self.in_range(value) {
+        if typed && value.is_number() && !self.in_range(value) {
             return false;
         }
         match ty {
@@ -208,7 +218,7 @@ impl PropertyDef {
             PropType::Float => value.is_number(),
             PropType::Bool => value.is_boolean(),
             PropType::Timestamp => value.is_i64() || value.is_string(),
-            PropType::Date => value.as_str().is_some_and(crate::time::is_date),
+            PropType::Date => !typed || value.as_str().is_some_and(crate::time::is_date),
             PropType::List => value.is_array(),
             PropType::Json => true,
         }
@@ -268,18 +278,16 @@ impl PropertyDef {
     /// rule that existed before them? Those refusals carry
     /// `[check: bad_value]`; the others keep their text.
     pub fn refused_by_typed_rule(&self, value: &Value) -> bool {
-        self.accepts_untyped(value)
+        self.judge(value, false)
     }
 
     /// Does `value` pass the checks that existed before the typed ontology:
-    /// this definition without `min`, `max` and `items`, where any value fits
-    /// a `date` (no check existed for it)? Replays are judged by these
-    /// alone (docs/design/TYPED.md D6).
+    /// this definition without `min`, `max` and `items`, where a `date`
+    /// property keeps its string checks (`pattern`, `max_length`) but not
+    /// the calendar-day rule (no check existed for it)? Replays are judged
+    /// by these alone (docs/design/TYPED.md D6).
     pub fn accepts_untyped(&self, value: &Value) -> bool {
-        if !self.uses_typed_features() {
-            return self.accepts(value);
-        }
-        self.ty == PropType::Date || PropertyDef { min: None, max: None, items: None, ..self.clone() }.accepts(value)
+        self.judge(value, false)
     }
 
     /// Does this definition use a field added by the typed ontology (`date`,
@@ -2225,6 +2233,23 @@ mod tests {
         assert!(e.to_string().contains("state 'off' is not valid"), "{e}");
         let e = s.validate_replayed_entity("a", None, &props(json!({ "d": "soon" })), true, false).unwrap_err();
         assert_eq!(e.to_string(), "invalid: a.n is required");
+    }
+
+    #[test]
+    fn replays_keep_the_string_checks_of_a_date_property() {
+        let day = prop("type = 'date'\npattern = '^20'\nmax_length = 10");
+        // The calendar-day rule is skipped: it is the typed ontology's own.
+        assert!(day.accepts_untyped(&json!("2026-02-30")) && day.accepts_untyped(&json!(1_792_238_400_000_i64)));
+        assert!(!day.accepts(&json!("2026-02-30")) && day.refused_by_typed_rule(&json!("2026-02-30")));
+        // pattern and max_length predate it: a replay still answers to them.
+        for older in [json!("1999-01-01"), json!("2026-01-01T00:00")] {
+            assert!(!day.accepts_untyped(&older) && !day.refused_by_typed_rule(&older), "{older}");
+        }
+        // Without typed fields the two judgements agree.
+        let plain = prop("type = 'string'\npattern = '^a'");
+        for v in [json!("ab"), json!("b"), json!(1), Value::Null] {
+            assert_eq!(plain.accepts(&v), plain.accepts_untyped(&v), "{v}");
+        }
     }
 
     fn compile_err(toml_text: &str) -> String {

@@ -94,8 +94,15 @@ refusal ends in `[check: bad_value]`, which `Error::check()` reads back; a
 value of the wrong JSON type keeps the refusal text it always had. Writes
 that move or restore stored data (schema migrations, action undo, entity
 merge) skip these rules and still pass every older check, so values stored
-before a rule was declared do not block them (TYPED.md D6); the plan judges
-the values a migration writes (`set_default`, `convert`). The
+before a rule was declared do not block them (TYPED.md D6). The plan judges
+what a migration writes instead: a `set_default` value against the
+definition of every kind it lands in (a supertype or interface selector
+reaches stricter subtypes), `convert` output likewise, and the values a
+retype, a kind rename or a property rename moves under the target
+definition. A moved value that fit where it was stored but not where it
+lands needs `set_default`, `convert` or `drop_values` (a change-level one
+applies to the retyped objects of its type); one stored before its rule
+moves on, and the plan warns with a count. The
 other declarations are checked when the schema compiles; judging writes
 against them is the next step of phase 1 (TYPED.md section 6).
 
