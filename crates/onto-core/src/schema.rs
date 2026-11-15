@@ -894,6 +894,31 @@ struct SchemaFile {
     pack: Option<crate::packs::PackMeta>,
 }
 
+/// The typed core of one schema layer: its interfaces, object types and
+/// link types. A `.onto` file parses into one ([`crate::dsl::parse`]); a
+/// TOML layer's typed core is one too, and both merge through the same
+/// rules (docs/design/TYPED.md section 8.3).
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Layer {
+    pub interfaces: BTreeMap<String, InterfaceType>,
+    pub object_types: BTreeMap<String, ObjectType>,
+    pub link_types: BTreeMap<String, LinkType>,
+}
+
+/// The format a [`Layer`] was written in, which decides one merge rule: a
+/// link type from a `.onto` layer keeps the previous definition's
+/// `backing`, which the language cannot express.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LayerFormat {
+    Toml,
+    Onto,
+}
+
+/// Does `path` name a schema-language file (`.onto`)?
+fn is_onto_path(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("onto"))
+}
+
 impl Schema {
     /// Empty schema: everything is allowed in non-strict mode.
     pub fn empty() -> Self {
@@ -918,7 +943,8 @@ impl Schema {
         }
     }
 
-    /// Layer a built-in package (`nexc-execution`, ...) or a TOML file.
+    /// Layer a built-in package (`nexc-execution`, ...) or a schema file
+    /// (TOML, or `.onto`: see [`extend_file`](Self::extend_file)).
     pub fn extend_source(&mut self, source: &str, resolve: impl Fn(&str) -> std::path::PathBuf) -> Result<()> {
         match source.strip_prefix("builtin:") {
             Some(name) => self.extend_toml(builtin_package(name)?),
@@ -926,8 +952,18 @@ impl Schema {
         }
     }
 
+    /// A base schema from a TOML file. A `.onto` file is refused: the
+    /// schema language is for extend layers only, because it has no name or
+    /// version (docs/design/TYPED.md section 8).
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
+        if is_onto_path(path) {
+            return Err(Error::Config(format!(
+                "schema {}: a .onto file is an extend layer, not a base schema (the schema language has no name \
+                 or version); load a TOML or built-in base and list the file in [ontology] extend",
+                path.display()
+            )));
+        }
         let text = std::fs::read_to_string(path)
             .map_err(|e| Error::Config(format!("reading schema {}: {e}", path.display())))?;
         Self::from_toml(&text)
@@ -951,15 +987,8 @@ impl Schema {
         if let Some(version) = file.version {
             self.version = version;
         }
-        for (name, t) in file.object_types {
-            match self.object_types.get_mut(&name) {
-                Some(cur) => cur.merge(t),
-                None => {
-                    self.object_types.insert(name, t);
-                }
-            }
-        }
-        self.link_types.extend(file.link_types);
+        let core = Layer { interfaces: file.interfaces, object_types: file.object_types, link_types: file.link_types };
+        self.extend_layer(core, LayerFormat::Toml);
         for rule in file.rules {
             self.rules.retain(|r| r.name != rule.name);
             self.rules.push(rule);
@@ -967,7 +996,6 @@ impl Schema {
         if let Some(analysis) = file.analysis {
             self.analysis = analysis;
         }
-        self.interfaces.extend(file.interfaces);
         if let Some(g) = file.glossary {
             self.glossary.kinds.extend(g.kinds);
             self.glossary.relations.extend(g.relations);
@@ -980,6 +1008,48 @@ impl Schema {
         self.compile()
     }
 
+    /// Layer a schema-language text (`.onto`, docs/design/TYPED.md section
+    /// 8) on top, then compile. It merges by the rules of a TOML layer:
+    /// object types field by field, interfaces and link types last-wins by
+    /// name, except that a link type keeps the previous definition's
+    /// `backing` when it declares none (the language cannot express one).
+    /// Like [`extend_toml`](Self::extend_toml) it mutates before compiling,
+    /// so a caller that must not be left half-merged layers on a clone.
+    pub fn extend_dsl(&mut self, text: &str) -> Result<()> {
+        self.extend_onto(text, "schema language")
+    }
+
+    /// [`extend_dsl`](Self::extend_dsl), with diagnostics prefixed by
+    /// `origin` (a file path, or "schema language").
+    fn extend_onto(&mut self, text: &str, origin: &str) -> Result<()> {
+        let layer = crate::dsl::parse(text).map_err(|d| Error::Config(crate::dsl::describe(&d, origin)))?;
+        self.extend_layer(layer, LayerFormat::Onto);
+        self.compile()
+    }
+
+    /// Merge a layer's typed core without compiling: object types field by
+    /// field ([`ObjectType::merge`]), interfaces and link types last-wins by
+    /// name in every format (the built-in layers depend on replacement). A
+    /// link type from a `.onto` layer keeps the previous definition's
+    /// `backing` when it has none.
+    fn extend_layer(&mut self, layer: Layer, format: LayerFormat) {
+        for (name, t) in layer.object_types {
+            match self.object_types.get_mut(&name) {
+                Some(cur) => cur.merge(t),
+                None => {
+                    self.object_types.insert(name, t);
+                }
+            }
+        }
+        for (name, mut lt) in layer.link_types {
+            if format == LayerFormat::Onto && lt.backing.is_none() {
+                lt.backing = self.link_types.get(&name).and_then(|prev| prev.backing.clone());
+            }
+            self.link_types.insert(name, lt);
+        }
+        self.interfaces.extend(layer.interfaces);
+    }
+
     /// A schema document as JSON (the shape `schema.get` returns and the
     /// live schema API stores), validated.
     pub fn from_json(value: Value) -> Result<Self> {
@@ -989,10 +1059,15 @@ impl Schema {
         Ok(schema)
     }
 
+    /// Layer a schema file on top: a `.onto` file in the schema language
+    /// ([`extend_dsl`](Self::extend_dsl)), any other path as TOML.
     pub fn extend_file(&mut self, path: impl AsRef<Path>) -> Result<()> {
         let path = path.as_ref();
         let text = std::fs::read_to_string(path)
             .map_err(|e| Error::Config(format!("reading schema {}: {e}", path.display())))?;
+        if is_onto_path(path) {
+            return self.extend_onto(&text, &path.display().to_string());
+        }
         self.extend_toml(&text)
     }
 

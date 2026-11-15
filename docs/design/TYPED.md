@@ -386,7 +386,7 @@ prop_decl   = name ":" type_ref [ "!" ] { annotation } ;
 type_ref    = "[" elem "]" | scalar ;
 elem        = "string" | "text" | "int" | "float" | "bool" | "timestamp" | "date" | enum ;
 scalar      = elem | "json" | "list" ;
-enum        = "enum" "(" word { "," word } ")" ;
+enum        = "enum" [ "(" word { "," word } ")" ] ; (* bare: an enum without values *)
 annotation  = "@" ident [ "(" arg { "," arg } ")" ] ;
 arg         = string | number | range | word ;
 range       = [ number ] ".." [ number ] ;          (* at least one bound *)
@@ -425,6 +425,9 @@ instead of 90.
 - Empty parentheses are an error.
 - `@range` needs `..` and at least one bound.
 - `@card(N)` means exactly N. `..b` means `0..b`.
+- A bare `enum` (or `[enum]`) is an enum without values. Compile keeps such an enum legal (D7, a lint
+  finding), so the printer must be able to write it; `enum()` is still an error. *(Added in stage 4: the
+  grammar of revision 2 required values, which left a stored schema the language could not express.)*
 
 `*` endpoints mean "any kind" (an empty `from` or `to`).
 
@@ -435,6 +438,7 @@ instead of 90.
 | object-type property | `@unique` | adds a one-member tuple to the type's `unique` |
 | property | `@searchable`, `@description("…")` | `searchable`, `description` |
 | property | `@pattern("…")`, `@max_length(n)`, `@range(a..b)` | `pattern`, `max_length`, `min`/`max` |
+| property | `@values(a, b)` | `values` of a property whose type is not an enum (an enum's values go in `enum(…)`) |
 | type | `@unique(a, b)`, `@closed` | `unique`, `closed` |
 | type | `@states(…)`, `@terminal(…)`, `@alert(…)` | `states`, `terminal_states`, `alert_states` |
 | type | `@description`, `@instruction`, `@label`, `@category(actor)`, `@color("#rrggbb")`, `@icon("…")` | same names |
@@ -445,6 +449,10 @@ instead of 90.
 
 An unknown annotation, or one in the wrong place, is an error. `@unique` on an interface property or a
 link property is an error.
+
+*Added in stage 4:* `@values`. `PropertyDef.values` is serialized for every type, and compile accepts it on
+a type other than `enum` (where nothing reads it). Without `@values` such a property could not round-trip.
+On an `enum` or `[enum(…)]` property, `@values` is an error.
 
 ### 8.3 Parser, diagnostics, layering
 
@@ -484,7 +492,8 @@ byte-stable for a given schema and options, which keeps provider prompt caches w
 - Every list prints in stored order: `states`, terminal and alert lists, `implements`, enum values,
   `from`, `to`, interface links and unique tuples. Order carries meaning in the model.
 - A type prints its own fields only, never inherited ones.
-- Container annotations go in the header.
+- Container annotations go in the header. Unique tuples print there too, in stored order (`@unique(email)`),
+  never as a property's `@unique`, so their order survives the round trip.
 - `weight` prints with Rust's `f32` `Display` (the shortest round-trip form, `0.8`) and is omitted when
   it is 1.0. `min` and `max` print with `f64` `Display`.
 - Strings escape `"`, `\` and every character below 0x20 plus 0x7F. A pattern is written as '…' when
@@ -503,7 +512,8 @@ The options:
 
   Implementers of a focused interface, and kinds at the far end of included links, appear only in a
   comment (`// also referenced: person, team`), never as declarations. An unknown focus name is an error.
-- `max_bytes`: stop at a declaration boundary. `truncated` and `omitted` say what was left out. The default
+- `max_bytes`: stop at a declaration boundary. `truncated` and `omitted` say what was left out (each
+  omitted declaration as its keyword and name: `type ticket`, `link assigned_to`). The default
   is 32 KiB on the action and MCP surfaces, and none in the library or CLI.
 
 A `compact` or `kinds` render starts with a marker line, `// onto render: compact kinds=issue,task`, so

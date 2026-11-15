@@ -12,7 +12,7 @@ use onto_core::automate::{AutomationState, Enablements};
 use onto_core::graph::Graph;
 use onto_core::lint::{self, CHECKS, LintDecision, LintQuery, NS_FEEDBACK, Severity};
 use onto_core::reason::{self, ReasonOptions};
-use onto_core::schema::{PACKAGES, Rule, builtin_package};
+use onto_core::schema::{PACKAGES, Rule};
 use onto_core::shape_model::{PropertyShape, Shape};
 use onto_core::{
     ActionContext, Entity, EntityInput, Error, EventFilter, Link, Mutation, Ontology, OntologyOptions, Principal,
@@ -23,40 +23,12 @@ fn all(_: &Entity) -> bool {
     true
 }
 
-fn layered(names: &[&str]) -> Schema {
-    let mut s = Schema::empty();
-    for n in names {
-        s.extend_toml(builtin_package(n).unwrap()).unwrap_or_else(|e| panic!("{names:?}: {e}"));
-    }
-    s
-}
-
 #[test]
 fn builtin_packages_have_no_errors() {
-    let mut combos: Vec<Vec<&str>> = vec![
-        vec!["enterprise"],
-        vec!["nexc-execution"],
-        vec!["enterprise", "nexc-execution"],
-        vec!["enterprise", "data-catalog"],
-        vec!["enterprise", "data-catalog", "code"],
-        vec!["enterprise", "data-catalog", "code", "nexc-execution"],
-    ];
-    // Packages that also load on their own are linted on their own; industry
-    // packs layer on enterprise, so they are linted there, one at a time and
-    // all together.
-    for (name, text) in PACKAGES {
-        if Schema::from_toml(text).is_ok() && !combos.iter().any(|c| c == &[*name]) {
-            combos.push(vec![name]);
-        }
-    }
-    let packs: Vec<&str> = onto_core::packs::REGISTRY.iter().map(|(id, _, _)| *id).collect();
-    for id in &packs {
-        combos.push(vec!["enterprise", id]);
-    }
-    combos.push([&["enterprise"][..], &packs].concat());
+    let combos = common::package_combos();
     assert!(PACKAGES.iter().all(|(n, _)| combos.iter().any(|c| c.contains(n))), "every package is covered");
     for names in combos {
-        let s = layered(&names);
+        let s = common::layered(&names);
         let r = lint::lint(&s, None, &all);
         let errors: Vec<_> = r.findings.iter().filter(|f| f.severity == Severity::Error).collect();
         assert!(errors.is_empty(), "{names:?}: {errors:#?}");

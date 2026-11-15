@@ -22,6 +22,7 @@ pub mod automate;
 pub mod catalog;
 pub mod changes;
 pub mod deps;
+pub mod dsl;
 pub mod engine;
 pub mod error;
 pub mod execution;
