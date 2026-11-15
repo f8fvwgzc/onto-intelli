@@ -44,7 +44,7 @@ Phase 2 holds the parts the review showed need more machinery first: §11.
 | D7 | **Compile gains no rule over constructs that compile today.** Every new compile check applies to a new field only, so every stored schema version still opens. An empty enum stays a lint finding. |
 | D8 | **Writer fence.** This build sets `WRITER_VERSION = 2`. A schema commit whose resulting schema uses any phase 1 declaration raises `head.min_writer` to 2 in the same transaction. An older build then refuses to write, instead of writing unjudged or storing a schema without the declarations. (FUNCTIONS.md D15 also claims 2: whichever lands second takes the next number.) |
 | D9 | **lge owns code instances; onto-intelli owns the vocabulary.** Symbols, files and call edges stay in lge's LadybugDB. Only a coarse, typed projection is written to the ontology, against `builtin:code-graph`: components, endpoints, tables and channels, plus the edges between them with provenance. |
-| D10 | **Refusals do not disclose what the writer cannot read.** A refusal names another object's id only when the writer may read it. Otherwise it says "another object you cannot read" and never echoes that object's values. |
+| D10 | **Refusals do not disclose what the writer cannot read.** A refusal names another object's id only when the writer may read it. Otherwise it says "another object you cannot read" and never echoes that object's values. A card refusal omits the link count when any counted link touches an object the writer cannot read. Stored plans, proposals, their failure text and their audit events follow the same rule for property names and samples that only unreadable objects hold. |
 
 ## 2. Ground truth (verified on `main`, 15a40f2)
 
@@ -221,14 +221,20 @@ that end at one object.
   `inverse_card` is not allowed.
 - Only stored links count, never links the reasoner derives.
 - `cardinality = "one"` keeps its meaning (linking again replaces the old link). With it, `card.max` must
-  be absent or 1.
+  be absent or 1, and `card.min` at most 1.
 - A `card` maximum without `cardinality = "one"` refuses the extra link instead of replacing.
 
 Compile rules (new fields only):
 
 - `card.min > 0` requires a non-empty `from`, and `inverse_card.min > 0` a non-empty `to`.
-- A minimum above zero is refused on a link type that has a `backing`, or that a `backing.links` entry
-  names. Sync writes those links on a later pass by design (§11).
+- A link type that has a `backing`, or that a `backing.links` entry names, declares neither `card` nor
+  `inverse_card`, neither bound. Sync writes those links on a later pass by design (§11), and a maximum
+  would fail a sync chunk.
+- `card.min > 0` is refused when a `from` kind, or a subtype of one, syncs from a backing
+  (`backing.sync = true`): sync creates those objects without the link. `inverse_card.min > 0` is
+  refused for the same reason when a `to` kind, or a subtype of one, syncs.
+- A connector purge deletes objects with ordinary `Delete` mutations, so a purge is judged like any
+  delete.
 
 Judging happens at commit end, and judges the delta (D3):
 
