@@ -95,7 +95,13 @@ every property of an object it creates, and on an update the properties
 whose value differs from the stored object. A value re-sent as it is stored
 is not judged, even when a rule declared later refuses it, and neither is
 one a commit changes and then restores: a commit that writes an object twice
-is judged against what was stored, not against its own first write. A refusal by one of
+is judged against what was stored, not against its own first write. An
+object the commit deletes and writes again is a new object: it is judged
+whole, like any create, by these rules and by `unique` and the bounds below.
+Under `strict`, every property the write names must be declared, whether or
+not its value changes. Properties are judged one at a time, name check then
+value, in the order of the write's property map, so a write with several
+faults is refused for the same one as before. A refusal by one of
 these rules ends in `[check: <name>]`, which `Error::check()` reads back;
 the older refusals (a value of the wrong JSON type, an enum value, a
 pattern, a maximum length, a state, an unknown property under `strict`, a

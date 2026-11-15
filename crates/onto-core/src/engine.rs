@@ -1689,9 +1689,9 @@ impl Ontology {
                 {
                     return Err(Error::Conflict(format!("{id} already exists as a {}", ex.kind)));
                 }
-                // The kind, the state and strict's property names are judged
-                // on the input, as before; values once the write is merged (D3).
-                schema.check_write_input(&kind, input.state.as_deref(), &input.props, strict)?;
+                // The kind and the state are judged on the input, as before;
+                // its properties once the write is merged (D3, judge_upsert).
+                schema.check_kind_and_state(&kind, input.state.as_deref(), strict)?;
                 let provenance = input.provenance.clone().map(|mut p| {
                     if p.at == 0 {
                         p.at = now;
@@ -1787,7 +1787,7 @@ impl Ontology {
                     ),
                 };
                 // Judged before the merged object replaces the staged one.
-                judge_upsert(schema, judged_against(st, &id), &entity, st.replay)?;
+                judge_upsert(schema, &input.props, judged_against(st, &id), &entity, strict, st.replay)?;
                 let mut events = Vec::new();
                 if action == "entity.create" || !changed.is_empty() {
                     let derived = entity.provenance.as_ref().map(|p| p.derived_from.clone()).unwrap_or_default();
@@ -2020,26 +2020,41 @@ impl Ontology {
 /// What an upsert of `id` is judged against (docs/design/TYPED.md D3): the
 /// object as stored, so a commit that writes an object twice is judged on
 /// what it changes from the stored value, not from its own first write; an
-/// object created earlier in the commit as staged (all its values were
-/// judged when it was created); `None` when this write creates the object,
-/// including one the commit deleted and now re-creates.
+/// object the commit created as staged (all its values were judged when it
+/// was created), and that includes a stored object the commit deleted and
+/// wrote again ([`Stage::before`]); `None` when this write creates the
+/// object.
 fn judged_against<'s>(st: &'s Stage<'_>, id: &str) -> Option<&'s Entity> {
     let staged = st.entity(id)?;
-    Some(st.g.get(id).filter(|stored| stored.kind == staged.kind).unwrap_or(staged))
+    Some(st.before(id).unwrap_or(staged))
 }
 
-/// The per-mutation value rules of an upsert, judged on the merged object
-/// against the object `before` the write ([`judged_against`], D3): every
-/// property of an object the write creates, and for an update only the
-/// properties whose value differs from `before` ([`Schema::judge_value`]).
-/// A created object holds its required properties; an update keeps those
-/// `before` held (section 4.6), except in a replay (D6).
-fn judge_upsert(schema: &Schema, before: Option<&Entity>, after: &Entity, replay: bool) -> Result<()> {
-    for (name, value) in &after.props {
-        if before.is_some_and(|b| b.props.get(name) == Some(value)) {
-            continue;
+/// The per-mutation rules of an upsert, judged on the merged object `after`
+/// against the object `before` the write ([`judged_against`], D3), one input
+/// property at a time in the input map's order, as before the typed
+/// ontology, so a write with several faults is refused for the same one: under `strict`
+/// a non-null property must be declared whether or not the write changes it
+/// ([`Schema::check_known`]), and its value is judged only when the write
+/// sets or changes it ([`Schema::judge_value`]), as it does every value of an
+/// object it creates. Every other value of `after` is either `before`'s or
+/// was judged by an earlier write of the commit. A created object holds its
+/// required properties; an update keeps those `before` held (section 4.6),
+/// except in a replay (D6).
+fn judge_upsert(
+    schema: &Schema,
+    input: &Map<String, Value>,
+    before: Option<&Entity>,
+    after: &Entity,
+    strict: bool,
+    replay: bool,
+) -> Result<()> {
+    for (name, value) in input.iter().filter(|(_, v)| !v.is_null()) {
+        schema.check_known(&after.kind, name, strict)?;
+        let written = after.props.get(name) == Some(value);
+        let kept = before.is_some_and(|b| b.props.get(name) == Some(value));
+        if written && !kept {
+            schema.judge_value(&after.kind, name, value, replay)?;
         }
-        schema.judge_value(&after.kind, name, value, replay)?;
     }
     match before {
         None => schema.check_required(&after.kind, &after.props),
@@ -2143,6 +2158,10 @@ struct Stage<'g> {
     order: Vec<Id>,
     link_put: HashMap<LinkKey, Link>,
     link_del: HashSet<LinkKey>,
+    /// Objects of the base graph the batch deleted and then wrote again: the
+    /// judge holds them to the rules of an object the batch creates
+    /// ([`Stage::before`]).
+    recreated: HashSet<Id>,
     /// The batch replays stored data ([`Extra::replay`]).
     replay: bool,
 }
@@ -2154,7 +2173,15 @@ struct Staged {
 
 impl<'g> Stage<'g> {
     fn new(g: &'g Graph, replay: bool) -> Self {
-        Self { g, ents: HashMap::new(), order: Vec::new(), link_put: HashMap::new(), link_del: HashSet::new(), replay }
+        Self {
+            g,
+            ents: HashMap::new(),
+            order: Vec::new(),
+            link_put: HashMap::new(),
+            link_del: HashSet::new(),
+            recreated: HashSet::new(),
+            replay,
+        }
     }
 
     fn entity(&self, id: &str) -> Option<&Entity> {
@@ -2164,9 +2191,22 @@ impl<'g> Stage<'g> {
         }
     }
 
+    /// The object `id` as the write judge sees it before the batch
+    /// (docs/design/TYPED.md D3, sections 4.3 and 4.5): as stored, or `None`
+    /// when the batch creates it, which includes a stored object the batch
+    /// deleted and wrote again. Such an object is new: every rule binds it as
+    /// it binds a create, not only what it changes from the deleted one.
+    fn before(&self, id: &str) -> Option<&Entity> {
+        if self.recreated.contains(id) { None } else { self.g.get(id) }
+    }
+
     fn put_entity(&mut self, e: Entity) {
-        if !self.ents.contains_key(&e.id) {
-            self.order.push(e.id.clone());
+        match self.ents.get(&e.id) {
+            None => self.order.push(e.id.clone()),
+            Some(None) if self.g.contains(&e.id) => {
+                self.recreated.insert(e.id.clone());
+            }
+            Some(_) => {}
         }
         self.ents.insert(e.id.clone(), Some(e));
     }

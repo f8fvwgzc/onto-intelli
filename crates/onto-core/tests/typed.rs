@@ -605,6 +605,24 @@ fn value_rules_judge_only_the_values_a_write_changes() {
     assert_eq!(prop_of(&o, "service:a", "replicas"), Some(json!(-5)), "nothing refused was written");
 }
 
+#[test]
+fn strict_refuses_a_write_with_several_faults_for_the_same_one_as_before() {
+    let strict = OntologyOptions { strict: true, ..Default::default() };
+    let legacy = vec![stored("service", "old", json!({ "legacy": 1 }))];
+    let o =
+        Ontology::open(replica_schema(), Arc::new(Seeded(MemoryStore::default(), legacy, Vec::new())), strict).unwrap();
+    // Each property is judged by name, then by value, in the map's order...
+    let e =
+        o.upsert(&ctx(), EntityInput::new("service", "a", "A").prop("replicas", "many").prop("zzz", 1)).unwrap_err();
+    assert_eq!(e.to_string(), r#"invalid: service.replicas must be int, got "many""#);
+    let e =
+        o.upsert(&ctx(), EntityInput::new("service", "a", "A").prop("aaa", 1).prop("replicas", "many")).unwrap_err();
+    assert_eq!(e.to_string(), "invalid: unknown property service.aaa (strict schema)");
+    // ...and strict names every property a write sends, even one it leaves as stored.
+    let e = o.upsert(&ctx(), EntityInput::new("service", "old", "Old").prop("legacy", 1)).unwrap_err();
+    assert_eq!(e.to_string(), "invalid: unknown property service.legacy (strict schema)");
+}
+
 /// Accounts (an enforced unique email, a required handle), a subtype, and
 /// cases unique by `(tracker, number)`.
 const ACCOUNTS: &str = r#"
@@ -897,6 +915,19 @@ fn unique_refusals_name_only_objects_the_writer_may_read() {
     assert!(e.to_string().contains("account:ada and account:boss share"), "{e}");
 }
 
+#[test]
+fn an_empty_unique_tuple_in_a_schema_built_in_code_binds_nothing() {
+    // Compile refuses an empty tuple; a schema an embedder builds in code
+    // and opens without compiling may still hold one.
+    let mut schema = Schema::from_toml(ACCOUNTS).unwrap();
+    schema.object_types.get_mut("case").expect("case").unique.insert(0, Vec::new());
+    let o = Ontology::in_memory(schema);
+    let case = |key: &str| upsert(EntityInput::new("case", key, key).prop("tracker", "jira").prop("number", 1));
+    o.apply(&ctx(), vec![case("c1")]).unwrap();
+    // The type's other tuples still bind.
+    assert_eq!(check_of(o.apply(&ctx(), vec![case("c2")])), "unique_conflict");
+}
+
 /// Tickets that belong to exactly one project (at most two per project),
 /// have at most one watcher, one assignee that a new one replaces, and
 /// people with at most two peers.
@@ -1040,6 +1071,78 @@ fn an_acknowledged_violator_can_be_repaired_step_by_step() {
     o.unlink(&ctx(), "ticket:over", "belongs_to", "project:p2").unwrap();
     // Below the minimum, a link is a repair.
     o.link(&ctx(), "ticket:orphan", "belongs_to", "project:p2").unwrap();
+}
+
+/// Deletes `id`.
+fn delete(id: &str) -> Mutation {
+    Mutation::Delete(onto_core::EntityRef { id: id.into() })
+}
+
+#[test]
+fn an_object_deleted_and_written_again_in_one_commit_is_judged_as_created() {
+    // Value rules: every later write is judged against the new object, not
+    // the deleted one, so a legacy value cannot come back.
+    let mut ranged = replica_schema();
+    ranged.extend_toml("[object_types.service]\nproperties.replicas = { type = 'int', min = 1 }\n").unwrap();
+    let store = Arc::new(Seeded(MemoryStore::default(), vec![stored_service("a", Some(-5))], Vec::new()));
+    let o = Ontology::open(ranged, store, OntologyOptions::default()).unwrap();
+    let replicas = |n: i64| upsert(EntityInput::new("service", "a", "a").prop("replicas", n));
+    assert_eq!(check_of(o.apply(&ctx(), vec![delete("service:a"), replicas(-5)])), "bad_value");
+    assert_eq!(check_of(o.apply(&ctx(), vec![delete("service:a"), replicas(3), replicas(-5)])), "bad_value");
+    assert_eq!(prop_of(&o, "service:a", "replicas"), Some(json!(-5)), "the commits are refused whole");
+
+    // required: the new object may not lose what its create gave it, though
+    // the deleted one lacked it.
+    let accounts = vec![
+        stored("account", "legacy", json!({ "email": "old@x.test" })),
+        stored("account", "x1", json!({ "email": "dup@x.test", "handle": "x1" })),
+        stored("account", "x2", json!({ "email": "dup@x.test", "handle": "x2" })),
+    ];
+    let o = legacy_world(ACCOUNTS, accounts, Vec::new());
+    let unset = Mutation::Patch(EntityPatch {
+        id: "account:legacy".into(),
+        unset: vec!["handle".into()],
+        ..Default::default()
+    });
+    let reborn = vec![delete("account:legacy"), upsert(account("legacy", "old@x.test")), unset];
+    assert_eq!(check_of(o.apply(&ctx(), reborn)), "required_removed");
+    // unique: a duplicate stored before the tuple cannot be created again.
+    let e = o.apply(&ctx(), vec![delete("account:x1"), upsert(account("x1", "dup@x.test"))]).unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "invalid: account:x1 and account:x2 share unique (email) of account [check: unique_conflict]"
+    );
+    o.apply(&ctx(), vec![delete("account:x1"), upsert(account("x1", "x1@x.test"))]).unwrap();
+
+    // card: the new object is held to the plain bounds, whatever the deleted
+    // one had.
+    let objects = vec![
+        stored("project", "p1", json!({})),
+        stored("project", "p2", json!({})),
+        stored("ticket", "over", json!({})),
+        stored("ticket", "orphan", json!({})),
+    ];
+    let links = ["p1", "p2"]
+        .iter()
+        .map(|p| stored_link("ticket:over", "belongs_to", &format!("project:{p}"), json!({})))
+        .collect();
+    let o = legacy_world(PROJECTS, objects, links);
+    let ticket = |key: &str, projects: &[&str]| {
+        let input = EntityInput::new("ticket", key, key);
+        upsert(projects.iter().fold(input, |i, p| i.link("belongs_to", format!("project:{p}"))))
+    };
+    let e = o.apply(&ctx(), vec![delete("ticket:orphan"), ticket("orphan", &[])]).unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "invalid: ticket:orphan would have 0 belongs_to links; card 1 needs at least 1 [check: card_min]"
+    );
+    let e = o.apply(&ctx(), vec![delete("ticket:over"), ticket("over", &["p1", "p2"])]).unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "invalid: ticket:over would have 2 belongs_to links; card 1 allows at most 1 [check: card_max]"
+    );
+    o.apply(&ctx(), vec![delete("ticket:orphan"), ticket("orphan", &["p1"])]).unwrap();
+    o.apply(&ctx(), vec![delete("ticket:over"), ticket("over", &["p2"])]).unwrap();
 }
 
 #[test]

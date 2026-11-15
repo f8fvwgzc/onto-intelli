@@ -51,21 +51,24 @@ fn shown<'a>(p: &Principal, e: &'a Entity, g: &Graph) -> &'a str {
 // ── unique (section 4.3) ─────────────────────────────────────────────────
 
 /// No two objects of `ty` or its subtypes share a tuple of `ty.unique`
-/// within a workspace. Judged for each object the commit creates or whose
+/// within a workspace. Judged for each object the commit creates (a stored
+/// one it deleted and wrote again included, [`Stage::before`]) or whose
 /// tuple it changes, against every other object of the final state: those
 /// the commit touches, and the stored ones it neither replaces nor deletes.
-/// A tuple with a missing or `null` member is exempt.
+/// A tuple with a missing or `null` member is exempt. An empty tuple names
+/// nothing to compare and is passed over (compile refuses one; a schema
+/// built in code may still hold it).
 fn judge_unique(schema: &Schema, st: &Stage<'_>, p: &Principal, ty: &ObjectType) -> Result<()> {
     let scope: Vec<String> = schema.concrete_kinds(&ty.name);
     let in_scope: HashSet<&str> = scope.iter().map(String::as_str).collect();
     let staged: Vec<&Entity> = st.ents.values().flatten().filter(|e| in_scope.contains(e.kind.as_str())).collect();
-    for members in &ty.unique {
+    for members in ty.unique.iter().filter(|m| !m.is_empty()) {
         let tuple = Tuple::new(schema, &scope, members);
         let mut moved: Vec<(&Entity, Vec<Cow<'_, str>>)> = staged
             .iter()
             .filter_map(|e| {
                 let key = tuple.key(e)?;
-                let before = st.g.get(&e.id).and_then(|b| tuple.key(b));
+                let before = st.before(&e.id).and_then(|b| tuple.key(b));
                 (before.as_ref() != Some(&key)).then_some((*e, key))
             })
             .collect();
@@ -77,7 +80,7 @@ fn judge_unique(schema: &Schema, st: &Stage<'_>, p: &Principal, ty: &ObjectType)
             moved.iter().map(|(e, k)| (e.workspace.as_str(), k.as_slice())).collect();
         // Most objects in scope share no first member with a moved tuple:
         // they are passed over before the rest of their tuple is read.
-        let firsts: HashSet<&str> = moved.iter().map(|(_, k)| k[0].as_ref()).collect();
+        let firsts: HashSet<&str> = moved.iter().filter_map(|(_, k)| k.first()).map(Cow::as_ref).collect();
         let stored = scope.iter().flat_map(|k| st.g.of_kind(k)).filter(|e| !st.ents.contains_key(&e.id));
         let mut holders: HashMap<(&str, Vec<Cow<'_, str>>), Vec<&Entity>> = HashMap::new();
         for e in staged.iter().copied().chain(stored) {
@@ -139,10 +142,10 @@ impl<'a> Tuple<'a> {
     }
 
     /// The canonical text of `e`'s value for member `i`, or `None` when it
-    /// is missing or `null`.
+    /// is missing or `null` (or the tuple has no member `i`).
     fn member<'e>(&self, e: &'e Entity, i: usize) -> Option<Cow<'e, str>> {
-        let v = e.props.get(&self.members[i]).filter(|v| !v.is_null())?;
-        let timestamp = self.timestamps.get(e.kind.as_str()).is_some_and(|t| t[i]);
+        let v = e.props.get(self.members.get(i)?).filter(|v| !v.is_null())?;
+        let timestamp = self.timestamps.get(e.kind.as_str()).is_some_and(|t| t.get(i) == Some(&true));
         Some(canonical(v, timestamp))
     }
 }
@@ -228,7 +231,9 @@ impl End {
 }
 
 /// The bounds of `lt` on the delta of the commit (D3): an object the commit
-/// creates is held to the plain bounds; one that existed before is refused
+/// creates (a stored one it deleted and wrote again included,
+/// [`Stage::before`]) is held to the plain bounds; one that existed before
+/// is refused
 /// only when the commit pushes it further past a bound, above the maximum
 /// with more links than before (`card_max`) or below the minimum with fewer
 /// (`card_min`), so an acknowledged violator can be repaired step by step.
@@ -262,13 +267,13 @@ fn judge_card(schema: &Schema, st: &Stage<'_>, p: &Principal, lt: &LinkType) -> 
             st.ents
                 .values()
                 .flatten()
-                .filter(|e| !st.g.contains(&e.id) && end.allows(schema, lt, &e.kind))
+                .filter(|e| st.before(&e.id).is_none() && end.allows(schema, lt, &e.kind))
                 .map(|e| e.id.as_str()),
         );
         for id in judged {
             // A deleted object holds no links and is held to no bound.
             let Some(e) = st.entity(id) else { continue };
-            let created = !st.g.contains(id);
+            let created = st.before(id).is_none();
             let net = delta.get(id).copied().unwrap_or(0);
             let after = end.count(st.g, id, rel) + net;
             if let Some(max) = card.max

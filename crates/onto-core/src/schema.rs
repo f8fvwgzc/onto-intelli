@@ -1552,7 +1552,8 @@ impl Schema {
     /// rule carries `[check: bad_value]`, an undeclared property of a closed
     /// kind `[check: undeclared_property]`. Connector sync pre-validates its
     /// rows with it; the engine judges only what a write changes (D3), with
-    /// [`check_write_input`](Self::check_write_input),
+    /// [`check_kind_and_state`](Self::check_kind_and_state),
+    /// [`check_known`](Self::check_known),
     /// [`judge_value`](Self::judge_value) and the required checks.
     pub fn validate_entity(
         &self,
@@ -1608,31 +1609,14 @@ impl Schema {
         Ok(())
     }
 
-    /// The checks of a write's input that do not depend on the stored
-    /// object, kept exactly as they were before the typed ontology: the kind
-    /// (under `strict`), the state, and under `strict` every non-null
-    /// property name, whether or not the write changes its value. The
-    /// values themselves are judged once the write is merged
-    /// ([`judge_value`](Self::judge_value), docs/design/TYPED.md D3).
-    pub fn check_write_input(
-        &self,
-        kind: &str,
-        state: Option<&str>,
-        props: &Map<String, Value>,
-        strict: bool,
-    ) -> Result<()> {
-        self.check_kind_and_state(kind, state, strict)?;
-        for (name, value) in props {
-            if !value.is_null() {
-                self.check_known(kind, name, strict)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// An unknown kind is refused under `strict`; a state must be one of the
-    /// kind's states when it declares any.
-    fn check_kind_and_state(&self, kind: &str, state: Option<&str>, strict: bool) -> Result<()> {
+    /// The first check of a write's input, kept exactly as it was before the
+    /// typed ontology: an unknown kind is refused under `strict`; a state
+    /// must be one of the kind's states when it declares any. The engine
+    /// then judges the input's properties one by one once the write is
+    /// merged ([`check_known`](Self::check_known), then
+    /// [`judge_value`](Self::judge_value) when the write changes the value;
+    /// docs/design/TYPED.md D3).
+    pub fn check_kind_and_state(&self, kind: &str, state: Option<&str>, strict: bool) -> Result<()> {
         let Some(ty) = self.object_types.get(kind) else {
             return if strict {
                 Err(Error::invalid(format!("unknown entity kind '{kind}' (strict schema)")))
@@ -1652,8 +1636,10 @@ impl Schema {
         Ok(())
     }
 
-    /// Under `strict`, a property the kind does not declare is refused.
-    fn check_known(&self, kind: &str, name: &str, strict: bool) -> Result<()> {
+    /// Under `strict`, a property the kind does not declare is refused,
+    /// whether or not the write changes its value (the check older than the
+    /// typed ontology, with its text).
+    pub fn check_known(&self, kind: &str, name: &str, strict: bool) -> Result<()> {
         if strict && self.prop_def(kind, name).is_none() {
             return Err(Error::invalid(format!("unknown property {kind}.{name} (strict schema)")));
         }
