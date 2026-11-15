@@ -203,15 +203,26 @@ Renames are breaking for callers, but they migrate their own data.
 The enforced declarations are checked against stored data only where the
 change set alters the rule in effect, after `extends` and `implements`
 (a type that starts to extend a closed parent becomes closed; renames
-alone change no rule), and over the data as the migration leaves it.
-Objects a `retype` moves into another kind are checked against its rules
-too. Data that broke the old rule already is not the change's business.
+alone change no rule; a `unique` tuple restated on a subtype, reordered,
+moved to a parent or joined by one over more members keeps the rule it
+had), and over the data as the migration leaves it. Data that broke the
+old rule already is not the change's business, unless the rule tightens
+for it (an object acknowledged above a maximum of 2 is an issue again
+under a maximum of 1).
+
+The migration itself is replayed without the enforced rules, so the plan
+also checks what the migration does under rules that stay: objects a
+`retype` moves into another kind; values a `set_default` or `convert`
+writes into a `unique` member; links a `move_links` moves into another
+link type (its properties and bounds); and objects whose links the
+migration deletes or moves, or whose other end it deletes, pushed further
+past a bound than they were.
 
 | Rule in effect | Stored data that breaks | Resolved by |
 |---|---|---|
 | a `unique` tuple added, or its scope widened | objects of one workspace that share it | fixing the data first, or `acknowledge` with `check: "unique_conflict"` |
-| `closed` turned on | objects holding properties the type does not declare (`visibility`, `acl` aside), one issue per kind and property | `drop_values` of the property, or `check: "undeclared_property"` |
-| link `properties` added or changed, link `closed` turned on | links whose properties do not fit | `delete_links`, or `check: "link_properties"` |
+| `closed` turned on, or a property removed from a closed type | objects holding properties the type does not declare (`visibility`, `acl` aside), one issue per kind and property; a property is named only to a reader who may read an object holding it, the others of a kind are one issue | `drop_values` of the property (selecting the kind, or the kind a `retype` moves the object from), or `check: "undeclared_property"`; a bare `acknowledge` that keeps a removed property's values does not accept them on a closed type |
+| link `properties` added or changed, link `closed` turned on, links moved in by `move_links` | links whose properties do not fit | `delete_links`, or `check: "link_properties"` |
 | `card` or `inverse_card` added or tightened, or a kind newly an allowed end | objects above the maximum, or below the minimum | above: `keep_latest` or `delete_links`; either: `check: "card"` |
 
 An acknowledged issue stays in the data, the plan warns with its count, and

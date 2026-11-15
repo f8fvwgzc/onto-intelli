@@ -615,7 +615,10 @@ message HealthStatus {
 // put_rule {def} · delete_* {name} · put_glossary_term {section, word, target} ·
 // delete_glossary_term {section, word} · set_analysis {def}.
 // Migrations: {action: delete_entities|retype|map_states|set_default|convert|drop_values|
-// delete_links|move_links|keep_latest|acknowledge, ...}.
+// delete_links|move_links|keep_latest|acknowledge, ...}. acknowledge {note?, check?}: with a
+// check (unique_conflict|undeclared_property|link_properties|card) it accepts only the stored
+// data a new enforced declaration breaks for that check; a bare acknowledge accepts none of it.
+// A plan's issue_samples name, per such issue, the first ids or links the reader may read.
 message SchemaChangeRequest {
   repeated google.protobuf.Struct changes = 1;
   string message = 2;

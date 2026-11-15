@@ -703,6 +703,397 @@ fn a_retype_into_a_closed_kind_is_judged_by_the_plan_and_the_dry_run_keeps_the_o
     assert_eq!(e.check(), Some("undeclared_property"), "{e}");
 }
 
+// ── migrations under rules that stay (D6) ───────────────────────────────
+
+/// `change`'s migrations: `first`, then `more`.
+fn with(first: Value, more: Value) -> Value {
+    let mut all = first;
+    if let (Some(all), Some(more)) = (all.as_array_mut(), more.as_array()) {
+        all.extend(more.iter().cloned());
+    }
+    all
+}
+
+const REVIEWS: &str = r#"
+[object_types.person]
+[object_types.doc]
+
+[link_types.reviewed_by]
+from = ["doc"]
+to = ["person"]
+card = "1.."
+"#;
+
+#[test]
+fn links_a_migration_deletes_below_an_unchanged_minimum_need_the_card_check() {
+    let o = world(REVIEWS);
+    o.apply(
+        &ctx(),
+        vec![
+            Mutation::Upsert(EntityInput::new("person", "a", "A")),
+            Mutation::Upsert(EntityInput::new("doc", "d1", "D1").link("reviewed_by", "person:a")),
+            Mutation::Upsert(EntityInput::new("doc", "d2", "D2").link("reviewed_by", "person:a")),
+        ],
+    )
+    .unwrap();
+    // d1's only review carries a property the typed link type refuses.
+    o.apply(&ctx(), vec![link_with("doc:d1", "reviewed_by", "person:a", json!({ "since": "soon" }))]).unwrap();
+    let typed = |migrations: Value| {
+        let all = with(json!([{ "action": "delete_links" }]), migrations);
+        put_link(&o, "reviewed_by", json!({ "properties": { "since": { "type": "date" } } }), all)
+    };
+    // The minimum stays as it was, but the replay would leave d1 below it
+    // unjudged: the plan holds it to the bound.
+    let p = plan_of(&o, typed(json!([])));
+    assert_eq!(
+        p.needs_migration,
+        ["1 entities have fewer than 1 reviewed_by links (card 1..): fix the data first, or add acknowledge with \
+          check card"]
+    );
+    let card = p.issue_samples.iter().find(|s| s.check == "card").expect("a card issue");
+    assert_eq!((card.change, card.sample.as_slice()), (Some(0), ["doc:d1".to_string()].as_slice()));
+    only_its_check_acknowledges(&o, "card", "1 entities keep fewer than 1 reviewed_by links", typed);
+    let acknowledged = typed(json!([{ "action": "acknowledge", "check": "card" }]));
+    o.schema_apply(&ctx(), set(json!({ "changes": [acknowledged] }))).unwrap();
+    assert!(o.neighbors(&admin(), "doc:d1", Some("reviewed_by")).unwrap().is_empty());
+    assert_eq!(o.neighbors(&admin(), "doc:d2", Some("reviewed_by")).unwrap().len(), 1);
+}
+
+const HANDOVER: &str = r#"
+[object_types.person]
+[object_types.project]
+
+[link_types.leads]
+from = ["person"]
+to = ["project"]
+card = "0..1"
+closed = true
+
+[link_types.drives]
+from = ["person"]
+to = ["project"]
+"#;
+
+#[test]
+fn links_a_migration_moves_into_a_bounded_closed_type_are_judged_by_its_rules() {
+    let o = world(HANDOVER);
+    let new = |kind: &str, key: &str| Mutation::Upsert(EntityInput::new(kind, key, key));
+    o.apply(
+        &ctx(),
+        vec![new("person", "a"), new("person", "b"), new("project", "p1"), new("project", "p2"), new("project", "p3")],
+    )
+    .unwrap();
+    o.apply(
+        &ctx(),
+        vec![
+            link_with("person:a", "leads", "project:p1", json!({})),
+            link_with("person:a", "drives", "project:p2", json!({})),
+            link_with("person:b", "drives", "project:p3", json!({ "note": "interim" })),
+        ],
+    )
+    .unwrap();
+    let retire = |migrations: Value| {
+        let all = with(json!([{ "action": "move_links", "to": "leads" }]), migrations);
+        json!({ "op": "delete_link_type", "name": "drives", "migrations": all })
+    };
+    let p = plan_of(&o, retire(json!([])));
+    assert_eq!(
+        p.needs_migration,
+        [
+            "1 leads links hold properties that link type leads does not accept: add delete_links or acknowledge \
+             with check link_properties",
+            "1 entities have more than 1 leads links (card 0..1): add keep_latest, delete_links or acknowledge with \
+             check card",
+        ]
+    );
+    assert!(p.issue_samples.iter().all(|s| s.change == Some(0)), "{:?}", p.issue_samples);
+    let resolved = retire(json!([
+        { "action": "keep_latest", "rel": "leads" },
+        { "action": "acknowledge", "check": "link_properties" } ]));
+    let p = plan_of(&o, resolved.clone());
+    assert!(p.applicable(), "{p:?}");
+    assert!(!p.warnings.iter().any(|w| w.contains("matches no affected data")), "{:?}", p.warnings);
+    o.schema_apply(&ctx(), set(json!({ "changes": [resolved] }))).unwrap();
+    assert_eq!(o.neighbors(&admin(), "person:a", Some("leads")).unwrap().len(), 1);
+    assert_eq!(o.neighbors(&admin(), "person:b", Some("leads")).unwrap().len(), 1, "acknowledged");
+}
+
+const OWNED_GADGETS: &str = r#"
+[object_types.person]
+[object_types.gadget]
+[object_types.device]
+
+[link_types.owned_by]
+from = ["device"]
+to = ["person"]
+card = "1.."
+"#;
+
+#[test]
+fn a_retype_into_an_allowed_end_comes_under_its_minimum() {
+    let o = world(OWNED_GADGETS);
+    o.upsert(&ctx(), EntityInput::new("gadget", "g1", "G1")).unwrap();
+    let reason = "1 entities have fewer than 1 owned_by links (card 1..)";
+    let retype = |migrations: Value| {
+        let all = with(json!([{ "action": "retype", "to": "device" }]), migrations);
+        json!({ "op": "delete_object_type", "name": "gadget", "migrations": all })
+    };
+    let p = plan_of(&o, retype(json!([])));
+    assert_eq!(p.needs_migration, [format!("{reason}: fix the data first, or add acknowledge with check card")]);
+    only_its_check_acknowledges(&o, "card", "1 entities keep fewer than 1 owned_by links", retype);
+    // A retype given for the whole set names the change it resolves.
+    let whole = set(json!({ "changes": [ { "op": "delete_object_type", "name": "gadget" } ],
+        "migrations": [{ "action": "retype", "kind": "gadget", "to": "device" }] }));
+    let p = o.schema_plan(&admin(), &whole).unwrap();
+    assert_eq!(p.issue_samples[0].change, Some(0));
+    assert!(p.changes[0].reasons.contains(&reason.to_string()), "{:?}", p.changes);
+}
+
+#[test]
+fn tightening_a_bound_reports_objects_already_past_the_old_one() {
+    let o = ownership();
+    let acknowledged =
+        put_link(&o, "owns", json!({ "card": "0..2" }), json!([{ "action": "acknowledge", "check": "card" }]));
+    o.schema_apply(&ctx(), set(json!({ "changes": [acknowledged] }))).unwrap();
+    // person:a holds 3 links: accepted above 2, not above 1.
+    let tighter = |migrations: Value| put_link(&o, "owns", json!({ "card": "0..1" }), migrations);
+    let p = plan_of(&o, tighter(json!([])));
+    assert_eq!(
+        p.needs_migration,
+        ["1 entities have more than 1 owns links (card 0..1): add keep_latest, delete_links or acknowledge with \
+          check card"]
+    );
+    assert_eq!(p.issue_samples[0].sample, ["person:a"]);
+    only_its_check_acknowledges(&o, "card", "1 entities keep more than 1 owns links", tighter);
+    // Renamed in the same set, the tighter bound is the put's issue.
+    let mut def = serde_json::to_value(&o.schema().link_types["owns"]).unwrap();
+    def["card"] = json!("0..1");
+    let renamed = set(json!({ "changes": [
+        { "op": "rename_link_type", "from": "owns", "to": "holds" },
+        { "op": "put_link_type", "name": "holds", "def": def } ] }));
+    let p = o.schema_plan(&admin(), &renamed).unwrap();
+    assert_eq!(p.issue_samples.iter().map(|s| s.change).collect::<Vec<_>>(), [Some(1)], "{:?}", p.issue_samples);
+}
+
+const CODED: &str = r#"
+[object_types.person]
+unique = [["code"]]
+properties.code = { type = "string" }
+
+[object_types.seat]
+unique = [["number"]]
+properties.number = { type = "string" }
+"#;
+
+#[test]
+fn values_a_migration_writes_into_a_unique_member_are_judged_by_the_tuple() {
+    let o = world(CODED);
+    o.apply(
+        &ctx(),
+        vec![
+            Mutation::Upsert(EntityInput::new("person", "p1", "P1").prop("code", "toolong1")),
+            Mutation::Upsert(EntityInput::new("person", "p2", "P2").prop("code", "toolong2")),
+            Mutation::Upsert(EntityInput::new("person", "p3", "P3").prop("code", "ok")),
+            Mutation::Upsert(EntityInput::new("seat", "s1", "S1").prop("number", "7")),
+            Mutation::Upsert(EntityInput::new("seat", "s2", "S2").prop("number", " 7")),
+            Mutation::Upsert(EntityInput::new("seat", "s3", "S3").prop("number", "8")),
+        ],
+    )
+    .unwrap();
+    // A set_default gives two codes the same value under the unchanged tuple.
+    let shorter = |migrations: Value| {
+        let def = json!({ "type": "string", "max_length": 5 });
+        json!({ "op": "put_property", "object_type": "person", "name": "code", "def": def, "migrations": migrations })
+    };
+    let fill = json!([{ "action": "set_default", "value": "XXXXX" }]);
+    let p = plan_of(&o, shorter(fill.clone()));
+    assert_eq!(
+        p.needs_migration,
+        ["2 entities share unique (code) of person in their workspace (1 group): fix the data first, or add \
+          acknowledge with check unique_conflict"]
+    );
+    assert_eq!(
+        (p.issue_samples[0].change, p.issue_samples[0].sample.as_slice()),
+        (Some(0), ["person:p1".to_string(), "person:p2".to_string()].as_slice())
+    );
+    only_its_check_acknowledges(&o, "unique_conflict", "2 entities keep sharing unique (code) of person", |more| {
+        shorter(with(fill.clone(), more))
+    });
+    assert!(plan_of(&o, shorter(json!([{ "action": "drop_values" }]))).applicable(), "a dropped value shares nothing");
+    // So does a convert: " 7" and "7" are both 7.
+    let numeric = json!({ "op": "put_property", "object_type": "seat", "name": "number", "def": { "type": "int" },
+        "migrations": [{ "action": "convert" }] });
+    assert_eq!(
+        plan_of(&o, numeric).needs_migration,
+        ["2 entities share unique (number) of seat in their workspace (1 group): fix the data first, or add \
+          acknowledge with check unique_conflict"]
+    );
+}
+
+// ── rules in effect, and what a reader may see ──────────────────────────
+
+const PARTIES: &str = r#"
+[object_types.party]
+properties.email = { type = "string" }
+properties.team = { type = "string" }
+
+[object_types.person]
+extends = "party"
+
+[object_types.employee]
+extends = "person"
+"#;
+
+/// Two employees sharing email and team, accepted under `tuples` on person.
+fn parties_with_an_acknowledged_pair(tuples: Value) -> Ontology {
+    let o = world(PARTIES);
+    let employee = |key: &str| EntityInput::new("employee", key, key).prop("email", "x@test").prop("team", "core");
+    o.apply(&ctx(), vec![Mutation::Upsert(employee("e1")), Mutation::Upsert(employee("e2"))]).unwrap();
+    let ack = json!([{ "action": "acknowledge", "check": "unique_conflict" }]);
+    o.schema_apply(&ctx(), set(json!({ "changes": [put_type(&o, "person", json!({ "unique": tuples }), ack)] })))
+        .unwrap();
+    o
+}
+
+/// The plan of `set` breaks nothing, finds no issue and names no loosening.
+fn no_effective_change(o: &Ontology, set: &SchemaChangeSet) {
+    let p = o.schema_plan(&admin(), set).unwrap();
+    assert!(p.applicable() && !p.breaking && p.issue_samples.is_empty(), "{p:?}");
+    assert!(p.changes.iter().all(|c| c.reasons.is_empty()), "{:?}", p.changes);
+}
+
+#[test]
+fn a_tuple_already_in_effect_keeps_acknowledged_data_acknowledged() {
+    let o = parties_with_an_acknowledged_pair(json!([["email"]]));
+    let one = |change: Value| set(json!({ "changes": [change] }));
+    // A subtype restating the tuple, or one over more members (sharing
+    // them shares the email)...
+    no_effective_change(&o, &one(put_type(&o, "employee", json!({ "unique": [["email"]] }), json!([]))));
+    no_effective_change(
+        &o,
+        &one(put_type(&o, "person", json!({ "unique": [["email"], ["email", "team"]] }), json!([]))),
+    );
+    // ...or the tuple moved to the parent: its acknowledged pair stays
+    // acknowledged and nothing is dropped.
+    let moved = set(json!({ "changes": [
+        put_type(&o, "party", json!({ "unique": [["email"]] }), json!([])),
+        put_type(&o, "person", json!({ "unique": [] }), json!([])) ] }));
+    no_effective_change(&o, &moved);
+    // A party sharing the email is a group the wider scope makes.
+    o.upsert(&ctx(), EntityInput::new("party", "q", "Q").prop("email", "x@test")).unwrap();
+    assert_eq!(
+        o.schema_plan(&admin(), &moved).unwrap().needs_migration,
+        ["3 entities share unique (email) of party in their workspace (1 group): fix the data first, or add \
+          acknowledge with check unique_conflict"]
+    );
+    // A reordered tuple is the same rule.
+    let o = parties_with_an_acknowledged_pair(json!([["email", "team"]]));
+    no_effective_change(&o, &one(put_type(&o, "person", json!({ "unique": [["team", "email"]] }), json!([]))));
+}
+
+#[test]
+fn a_closed_type_names_no_property_the_planner_cannot_read() {
+    let o = world(VENDORS);
+    let restricted = EntityInput::new("vendor", "v1", "V1")
+        .prop("merger_codename", "lark")
+        .prop("visibility", "restricted")
+        .prop("acl", json!(["person:boss"]));
+    o.upsert(&ctx(), restricted).unwrap();
+    o.upsert(&ctx(), EntityInput::new("vendor", "v2", "V2").prop("color", "red")).unwrap();
+    let close =
+        |migrations: Value| set(json!({ "changes": [put_type(&o, "vendor", json!({ "closed": true }), migrations)] }));
+    let eve = Principal::member("eve", "default");
+    let p = o.schema_plan(&eve, &close(json!([]))).unwrap();
+    assert_eq!(
+        p.needs_migration,
+        [
+            "1 vendor entities hold color, which closed vendor does not declare: add drop_values or acknowledge with \
+             check undeclared_property",
+            "1 vendor entities hold properties that closed vendor does not declare: add drop_values or acknowledge \
+             with check undeclared_property",
+        ]
+    );
+    assert!(!serde_json::to_string(&p).unwrap().contains("merger_codename"), "{p:?}");
+    let p = o.schema_plan(&admin(), &close(json!([]))).unwrap();
+    assert!(p.needs_migration.iter().any(|n| n.starts_with("1 vendor entities hold merger_codename,")), "{p:?}");
+    // The plan resolves alike for every reader.
+    let dropped = close(json!([
+        { "action": "drop_values", "property": "color" },
+        { "action": "drop_values", "property": "merger_codename" } ]));
+    let color_only = close(json!([{ "action": "drop_values", "property": "color" }]));
+    for reader in [&eve, &admin()] {
+        assert!(o.schema_plan(reader, &dropped).unwrap().applicable());
+        assert!(!o.schema_plan(reader, &color_only).unwrap().applicable());
+    }
+}
+
+const GADGET_COLORS: &str = r#"
+[object_types.gadget]
+properties.color = { type = "string" }
+
+[object_types.device]
+closed = true
+properties.serial = { type = "string" }
+"#;
+
+#[test]
+fn values_a_retype_moves_into_a_closed_kind_are_dropped_by_the_stored_kind_too() {
+    let o = world(GADGET_COLORS);
+    o.upsert(&ctx(), EntityInput::new("gadget", "g1", "G1").prop("color", "red")).unwrap();
+    // drop_values on the delete selects gadget, the kind the value is stored under.
+    let retype = json!({ "op": "delete_object_type", "name": "gadget", "migrations": [
+        { "action": "retype", "to": "device" }, { "action": "drop_values", "property": "color" } ] });
+    let p = plan_of(&o, retype.clone());
+    assert!(p.applicable(), "{p:?}");
+    assert!(!p.warnings.iter().any(|w| w.contains("matches no affected data")), "{:?}", p.warnings);
+    // A retype given for the whole set names the change it resolves.
+    let whole = set(json!({ "changes": [ { "op": "delete_object_type", "name": "gadget" } ],
+        "migrations": [{ "action": "retype", "kind": "gadget", "to": "device" }] }));
+    let p = o.schema_plan(&admin(), &whole).unwrap();
+    assert_eq!(p.issue_samples[0].change, Some(0));
+    assert!(p.changes[0].reasons.contains(&p.issue_samples[0].reason), "{:?}", p.changes);
+    o.schema_apply(&ctx(), set(json!({ "changes": [retype] }))).unwrap();
+    assert_eq!(o.get(&admin(), "device:g1").unwrap().props.get("color"), None);
+}
+
+const FAXES: &str = r#"
+[object_types.vendor]
+properties.name = { type = "string" }
+properties.fax = { type = "string" }
+"#;
+
+#[test]
+fn a_property_removed_from_a_closed_type_needs_the_undeclared_property_check() {
+    let o = world(FAXES);
+    o.upsert(&ctx(), EntityInput::new("vendor", "v1", "V1").prop("fax", "123")).unwrap();
+    let needs_check = |p: &SchemaPlan| {
+        assert!(!p.applicable(), "{p:?}");
+        assert!(
+            p.needs_migration.iter().any(|n| n.starts_with("1 vendor entities hold fax, which closed vendor does not")),
+            "{:?}",
+            p.needs_migration
+        );
+    };
+    let bare = json!([{ "action": "acknowledge" }]);
+    let both = json!([{ "action": "acknowledge" }, { "action": "acknowledge", "check": "undeclared_property" }]);
+    // Closing the type and removing fax in one change: a bare acknowledge
+    // keeps fax as untyped data, which closed vendor refuses.
+    let mut def = serde_json::to_value(&o.schema().object_types["vendor"]).unwrap();
+    def["closed"] = json!(true);
+    def["properties"].as_object_mut().unwrap().remove("fax");
+    let close =
+        |migrations: Value| json!({ "op": "put_object_type", "name": "vendor", "def": def, "migrations": migrations });
+    needs_check(&plan_of(&o, close(bare.clone())));
+    assert!(plan_of(&o, close(both.clone())).applicable());
+    assert!(plan_of(&o, close(json!([{ "action": "drop_values", "property": "fax" }]))).applicable());
+    // So does removing it from a type closed already.
+    o.schema_apply(&ctx(), set(json!({ "changes": [put_type(&o, "vendor", json!({ "closed": true }), json!([]))] })))
+        .unwrap();
+    let delete = |migrations: Value| json!({ "op": "delete_property", "object_type": "vendor", "name": "fax", "migrations": migrations });
+    needs_check(&plan_of(&o, delete(bare)));
+    assert!(plan_of(&o, delete(both)).applicable());
+}
+
 mod pg {
     use super::*;
     use crate::common::TestTenant;

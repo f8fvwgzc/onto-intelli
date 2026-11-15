@@ -47,7 +47,7 @@ fn schema_change_props() -> Value {
         },
         "migrations": {
             "type": "array",
-            "description": "Migrations for breaking changes: {action: delete_entities|retype {to}|map_states {map, default}|set_default {property, value}|convert|drop_values|delete_links|move_links {to}|keep_latest|acknowledge}.",
+            "description": "Migrations for breaking changes: {action: delete_entities|retype {to}|map_states {map, default}|set_default {property, value}|convert|drop_values|delete_links|move_links {to}|keep_latest|acknowledge {note?, check?: unique_conflict|undeclared_property|link_properties|card}}. A bare acknowledge accepts vocabulary-only breaks; one with a check accepts only the stored data a new enforced declaration breaks for that check (unique_conflict, undeclared_property, link_properties or card).",
             "items": { "type": "object" }
         },
         "message": { "type": "string" }

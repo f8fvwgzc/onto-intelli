@@ -213,6 +213,19 @@ export interface SchemaPlan {
   likely_renames?: LikelyRename[];
   /** Shape results the change creates and resolves on today's graph (`schema.plan`). */
   shapes?: PlanShapeDelta;
+  /** Per issue of a new enforced declaration, the first ids or links the reader may read (none on a stored plan). */
+  issue_samples?: IssueSample[];
+}
+
+/** The stored data one issue of a new enforced declaration names (docs/SCHEMA.md). */
+export interface IssueSample {
+  /** The check an `acknowledge` names to accept it: unique_conflict, undeclared_property, link_properties or card. */
+  check: string;
+  /** The change it is attributed to (absent: the whole set). */
+  change?: number;
+  reason: string;
+  /** Object ids, or links as `from -rel-> to` (at most 10). */
+  sample?: string[];
 }
 
 export interface Review {
