@@ -167,7 +167,7 @@ pub(crate) fn canonical(v: &Value, timestamp: bool) -> Cow<'_, str> {
 // ── card and inverse_card (section 4.5) ──────────────────────────────────
 
 /// The links of a type a bound counts, at one object.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum End {
     /// Links that start at the object (`card`).
     Source,

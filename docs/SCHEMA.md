@@ -208,7 +208,16 @@ moved to a parent or joined by one over more members keeps the rule it
 had), and over the data as the migration leaves it. Data that broke the
 old rule already is not the change's business, unless the rule tightens
 for it (an object acknowledged above a maximum of 2 is an issue again
-under a maximum of 1).
+under a maximum of 1; a link acknowledged for one property is an issue
+again when another of its properties stops fitting; a `card` that counts
+another end, because the link type turns symmetric or stops being so, is
+a new bound; an object a `retype` moves into another closed kind brings
+its undeclared properties under that kind's rule). Where a group of
+objects sharing a `unique` tuple was accepted before and grows, only the
+objects that join it are counted ("1 entities share unique (email) of
+person in their workspace (1 group; 2 more accepted before)"). An issue
+under a rule that stays is attributed to the change whose migration moves
+the data, so that change's `acknowledge` accepts it.
 
 The migration itself is replayed without the enforced rules, so the plan
 also checks what the migration does under rules that stay: objects a
@@ -230,9 +239,15 @@ the rule binds new writes. Removing or loosening an enforced declaration
 breaks nothing, but the change's reasons name it ("drops unique (email) of
 person", "opens closed type vendor", "loosens card of owns from 0..2 to
 0..5", "lowers min of person.age from 0 to -5") and the plan's risk is at
-least `medium`. `rename_property` renames the property in the `unique`
+least `medium` (also "widens items of person.scores from int to float",
+"widens person.born from date to string", "makes link property since of
+owns optional"). `rename_property` renames the property in the `unique`
 tuples of its type and of the subtypes that inherit it; `delete_property`
-drops the tuples that name it, with a warning.
+drops the tuples that name it, with a warning for each one (a tuple that
+another one still implies is not a loosening). A plan stored in a
+proposal names no undeclared property: its texts say how many objects
+hold properties a closed type does not declare, and each reader's view of
+the proposal names the properties that reader may read in its samples.
 
 Each break must be resolved by a **migration**, given on the change or for
 the whole set (`"migrations": [...]`). Selectors you leave out (`kind`,
@@ -248,7 +263,7 @@ the whole set (`"migrations": [...]`). Selectors you leave out (`kind`,
 | `{ "action": "drop_values" }` | values that no longer fit, all values of a removed property, or values a newly closed type does not declare |
 | `{ "action": "delete_links" }` | links of a removed relation, links (or link properties) that no longer fit, extra links of a now single-valued relation or beyond a new `card`/`inverse_card` maximum |
 | `{ "action": "move_links", "to": "relates_to" }` | links of a removed relation |
-| `{ "action": "keep_latest" }` | a relation that becomes single-valued: keeps each source's newest link; above a new `card` or `inverse_card` maximum, each object's newest links up to it |
+| `{ "action": "keep_latest" }` | a relation that becomes single-valued: keeps each source's newest link; above a new `card` or `inverse_card` maximum, the newest links up to it (newest first, a link stays while each object past a maximum that it counts for has room, so one deletion can resolve both bounds) |
 | `{ "action": "acknowledge" }` | vocabulary-only breaks (a renamed inverse); in non-strict mode, keeping removed kinds, properties or relations as untyped data |
 | `{ "action": "acknowledge", "check": "unique_conflict" }` | stored data a new enforced declaration breaks, for that check only (`unique_conflict`, `undeclared_property`, `link_properties` or `card`); a bare `acknowledge` accepts none of it, and an unknown check is a plan error |
 
