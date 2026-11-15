@@ -5600,10 +5600,11 @@ impl Ontology {
     }
 
     /// The active schema's typed core in the schema language
-    /// ([`crate::dsl::render`], docs/design/TYPED.md section 8.4), for a
-    /// principal with a read role. An unknown focus kind is an error.
-    pub fn schema_render(&self, p: &Principal, options: &crate::dsl::RenderOptions) -> Result<crate::dsl::Rendered> {
-        self.schema_reader(p)?;
+    /// ([`crate::dsl::render`], docs/design/TYPED.md section 8.4). Like
+    /// [`Self::schema`] (the `schema.get` action), it checks no role: it
+    /// prints a part of the document every caller can already read. An
+    /// unknown focus kind is an error.
+    pub fn schema_render(&self, options: &crate::dsl::RenderOptions) -> Result<crate::dsl::Rendered> {
         crate::dsl::render(&self.schema(), options)
     }
 

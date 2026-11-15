@@ -18,7 +18,7 @@ plan fields are in [SCHEMA.md](SCHEMA.md#property-types-and-typed-declarations).
 | property | `items` | the element type of a `list`: `string`, `text`, `int`, `float`, `bool`, `timestamp`, `date` or `enum`. `values`, `pattern`, `max_length`, `min` and `max` then apply to each element, and a `null` element is refused |
 | property | `min`, `max` | inclusive bounds on an `int`, a `float`, or each element of a numeric list |
 | property | `required = true` | now also holds on update: a write may not remove a required value the object held |
-| object type | `unique = [["email"], ["tracker", "number"]]` | no two objects of the type (or its subtypes) in one workspace share the tuple. Values compare as text, case-sensitively; a tuple with a missing or `null` member is exempt |
+| object type | `unique = [["email"], ["tracker", "number"]]` | no two objects of the type (or its subtypes) in one workspace share the tuple. Values compare as text, case-sensitively, except that a `timestamp` compares as epoch milliseconds, so `2026-01-01` equals its millisecond value; a tuple with a missing or `null` member is exempt |
 | object type | `closed = true` | refuse properties the type, its ancestors and its interfaces do not declare (`visibility` and `acl` are always accepted) |
 | link type | `properties` | typed properties of the link itself (`since`, `role`, ...) |
 | link type | `closed = true` | refuse link properties the link type does not declare |
@@ -230,9 +230,14 @@ For agents: ask for `compact` and the kinds the task touches. That keeps
 the prompt small, and the `instruction` of each type and link arrives
 inside its declaration.
 
+Rendering needs the same permission as `schema.get`: it prints part of
+the document `schema.get` returns, so every caller that can read the
+schema can render it. The CLI fetches the document with `schema.get` and
+renders it locally, which is why it has no byte limit by default.
+
 | Library | Action | gRPC `SchemaService` | HTTP | CLI | MCP |
 |---|---|---|---|---|---|
-| `dsl::render(schema, options)`, `Ontology::schema_render(p, options)` | `schema.render` (read) | `Render` | `POST /v1/call/schema.render` | `onto schema render [--format full\|compact] [--kind k]... [--max-bytes n]` | `render_schema` |
+| `dsl::render(schema, options)`, `Ontology::schema_render(options)` | `schema.render` (read) | `Render` | `POST /v1/call/schema.render` | `onto schema render [--format full\|compact] [--kind k]... [--max-bytes n]` | `render_schema` |
 
 ```bash
 onto schema render --format compact --kind ticket

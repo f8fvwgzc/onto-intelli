@@ -644,7 +644,7 @@ onto schema approve prop_0199f… --comment "ok"
 | | Library (`Ontology`) | gRPC `onto_intelli.v1.SchemaService` | HTTP | Action |
 |---|---|---|---|---|
 | active document | `schema()` | `Get {version: 0}` | `GET /v1/schema` | `schema.get` |
-| typed core as `.onto` text | `schema_render(p, &options)` | `Render` | `POST /v1/call/schema.render` | `schema.render` |
+| typed core as `.onto` text | `schema_render(&options)` | `Render` | `POST /v1/call/schema.render` | `schema.render` |
 | status | `schema_status(p)` | `Status` | `GET /v1/schema/status` | `schema.status` |
 | dry run | `schema_plan(p, &set)` | `Plan` | `POST /v1/schema/plan` | `schema.plan` |
 | apply | `schema_apply(ctx, set)` | `Apply` | `POST /v1/schema/apply` | `schema.apply` |

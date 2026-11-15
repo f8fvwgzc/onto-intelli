@@ -1358,7 +1358,7 @@ impl Intelli {
             "schema.status" => to_json(&onto.schema_status(p)?),
             "schema.render" => {
                 let i: RenderIn = parse(action, input)?;
-                to_json(&onto.schema_render(p, &i.options()?)?)
+                to_json(&onto.schema_render(&i.options()?)?)
             }
             "schema.plan" => {
                 let set: SchemaChangeSet = parse(action, input)?;

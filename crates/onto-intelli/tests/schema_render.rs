@@ -55,20 +55,41 @@ async fn grow_schema(i: &Intelli) {
     i.call(&admin(), "schema.apply", json!({ "changes": changes, "message": "bulk" })).await.unwrap();
 }
 
+/// What `onto schema render` does: fetch the document with `schema.get`
+/// as `p` and render it on the client, with the library's defaults (no
+/// byte limit), so the caller compares it with an action call that names
+/// the same bound.
+async fn rendered_from_schema_get(i: &Intelli, p: &Principal, options: &RenderOptions) -> Value {
+    let mut doc = i.call(p, "schema.get", json!({})).await.unwrap();
+    doc.as_object_mut().unwrap().remove("schema_version");
+    let schema = Schema::from_json(doc).unwrap();
+    serde_json::to_value(dsl::render(&schema, options).unwrap()).unwrap()
+}
+
 #[tokio::test]
-async fn schema_render_is_a_read_for_every_principal_with_a_read_role() {
+async fn schema_render_is_a_read_open_to_every_principal_schema_get_serves() {
     let i = demo().await;
     let listed = ACTIONS.iter().find(|a| a.name == "schema.render").expect("schema.render is listed");
     assert!(!listed.write, "a read action");
     let viewer = Principal::viewer("v", "acme");
-    for p in [agent(), viewer, admin()] {
+    // A principal with no role: schema.get serves it the whole document, so
+    // schema.render (and the CLI, which renders schema.get's document) serve
+    // it too, and every surface agrees on who may render.
+    let nobody = Principal::named("user:n", &[], &["acme"]).unwrap();
+    let options = RenderOptions { max_bytes: Some(RENDER_DEFAULT_MAX_BYTES), ..Default::default() };
+    for p in [agent(), viewer, admin(), nobody] {
+        assert!(i.call(&p, "schema.get", json!({})).await.is_ok(), "{} reads the document", p.id);
         let r = i.call(&p, "schema.render", json!({})).await.unwrap();
         assert!(r["text"].as_str().unwrap().contains("type issue"), "{} reads it: {r}", p.id);
+        assert_eq!(r, rendered_from_schema_get(&i, &p, &options).await, "{}: the CLI path gives the same", p.id);
         assert!(i.admit(&p, "schema.render", &json!({})).is_ok());
+
+        let mcp = McpServer::new(i.clone(), p.clone(), false).with_profile("retrieval").unwrap();
+        for tool in ["get_schema", "render_schema"] {
+            let out = mcp_call(&mcp, tool, json!({})).await;
+            assert_eq!(out["result"]["isError"], false, "{} calls {tool}: {out}", p.id);
+        }
     }
-    let nobody = Principal::named("user:n", &[], &["acme"]).unwrap();
-    let err = i.call(&nobody, "schema.render", json!({})).await.unwrap_err();
-    assert!(matches!(err, Error::Denied(ref m) if m.contains("has no read role")), "{err}");
 }
 
 #[tokio::test]
