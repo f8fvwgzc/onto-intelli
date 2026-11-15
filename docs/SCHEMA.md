@@ -89,12 +89,43 @@ any of them raises the store's writer version ([STORAGE.md](STORAGE.md#upgrades-
 | link type | `closed = true` | refuse link properties the link type does not declare |
 | link type | `card`, `inverse_card` | how many links of the type one source (`card`) or one target (`inverse_card`) may have, written `"0..1"`, `"1.."`, `"2..5"` or `"1"` (exactly one). A minimum above 0 needs `from` (or `to`) and is refused on link types a backing writes; with `cardinality = "one"` the maximum is absent or 1; a symmetric link type takes `card` only |
 
-Writes are judged against `date`, `items`, `min` and `max` today. Such a
-refusal ends in `[check: bad_value]`, which `Error::check()` reads back; a
-value of the wrong JSON type keeps the refusal text it always had. Writes
-that move or restore stored data (schema migrations, action undo, entity
-merge) skip these rules and still pass every older check, so values stored
-before a rule was declared do not block them (TYPED.md D6). The plan judges
+Every write is judged by these declarations, on what it changes (TYPED.md
+D3). An upsert or patch is judged once `fill_only` and `replace` are merged:
+every property of an object it creates, and on an update the properties
+whose value it adds or changes. A value re-sent as it is stored is not
+judged, even when a rule declared later refuses it. A refusal by one of
+these rules ends in `[check: <name>]`, which `Error::check()` reads back;
+the older refusals (a value of the wrong JSON type, an enum value, a
+pattern, a maximum length, a state, an unknown property under `strict`, a
+required property missing on create) keep the text they always had.
+
+| Check | Raised when |
+|---|---|
+| `bad_value` | a changed value does not fit its range, its element type or `date`; a link property value does not fit its declaration |
+| `required_removed` | an update removes a required property the object held: a `null`, a patch `unset`, or a `replace` that leaves it out |
+| `required_missing` | a link lacks a required link property |
+| `undeclared_property` | a closed type (it or an ancestor declares `closed`) gets a property neither it, its ancestors nor its interfaces declare (`visibility` and `acl` are always accepted); a closed link type gets an undeclared link property |
+| `unique_conflict` | an object the commit creates, or whose tuple it changes, shares the tuple with another object of the type or its subtypes in its workspace. A missing or `null` member exempts the tuple; values compare as text, case-sensitively, a timestamp as epoch milliseconds |
+| `card_max`, `card_min` | an object would have more links of the type than `card` (or `inverse_card`) allows, or fewer than it needs |
+
+Link properties are judged against the whole map a link write carries
+(the write replaces it); re-sending an identical link is not judged. `unique`
+and the bounds are judged at the end of the commit, over its final state, so
+one `apply` can create an object together with the links it needs (an
+upsert's `links` do this in one mutation) or swap two unique values. Only
+stored links count. An object the commit creates is held to the plain
+bounds; one that existed before is refused only when the commit pushes it
+further past a bound (above the maximum with more links than before, below
+the minimum with fewer), so data accepted before a bound was declared can be
+repaired step by step. Links removed because their other end was deleted
+count, so deleting the one target an object needs is refused. Dry runs
+(sheet ingest, pack samples) report the same refusals. A refusal names
+another object only when the writer may read it, otherwise "another object
+you cannot read", and never shows that object's values.
+
+Writes that move or restore stored data (schema migrations, action undo,
+entity merge) skip these rules and still pass every older check, so data
+stored before a rule was declared does not block them (TYPED.md D6). The plan judges
 what a migration writes instead: a `set_default` value against the
 definition of every kind it lands in (a supertype or interface selector
 reaches stricter subtypes), `convert` output likewise, and the values a
@@ -102,9 +133,7 @@ retype, a kind rename or a property rename moves under the target
 definition. A moved value that fit where it was stored but not where it
 lands needs `set_default`, `convert` or `drop_values` (a change-level one
 applies to the retyped objects of its type); one stored before its rule
-moves on, and the plan warns with a count. The
-other declarations are checked when the schema compiles; judging writes
-against them is the next step of phase 1 (TYPED.md section 6).
+moves on, and the plan warns with a count.
 
 ## Impact and breaking changes
 

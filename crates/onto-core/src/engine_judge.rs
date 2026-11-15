@@ -1,0 +1,292 @@
+//! The commit-end write judge (docs/design/TYPED.md D5, sections 4.3 and
+//! 4.5): enforced `unique` tuples and link-count bounds (`card`,
+//! `inverse_card`), judged over the final staged state of a commit and only
+//! on what the commit moves (D3). Both callers of `stage` (`commit_locked`
+//! and `stage_only`) run it after every mutation is staged and before the
+//! overlay becomes a batch. Replays are not judged (D6). A refusal names
+//! another object only when the acting principal may read it (D10).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use serde_json::Value;
+
+use super::Stage;
+use crate::graph::{Graph, LinkKey};
+use crate::model::Entity;
+use crate::policy::{self, Principal};
+use crate::schema::{Card, LinkType, ObjectType, PropType, Schema};
+use crate::time::parse_ts;
+use crate::{Error, Result};
+
+/// What a refusal says instead of the id of an object the acting principal
+/// may not read (D10).
+const HIDDEN: &str = "another object you cannot read";
+
+/// Judge the commit staged in `st` for `p`: `unique_conflict`, then
+/// `card_max` and `card_min`, refusing on the first violation.
+pub(super) fn judge_commit(schema: &Schema, st: &Stage<'_>, p: &Principal) -> Result<()> {
+    if st.replay {
+        return Ok(());
+    }
+    for ty in schema.object_types.values().filter(|t| !t.unique.is_empty()) {
+        judge_unique(schema, st, p, ty)?;
+    }
+    for lt in schema.link_types.values().filter(|l| l.card.is_some() || l.inverse_card.is_some()) {
+        judge_card(schema, st, p, lt)?;
+    }
+    Ok(())
+}
+
+/// `e`'s id when `p` may read it, else [`HIDDEN`].
+fn shown<'a>(p: &Principal, e: &'a Entity, g: &Graph) -> &'a str {
+    if policy::visible(p, e, g) { &e.id } else { HIDDEN }
+}
+
+// ── unique (section 4.3) ─────────────────────────────────────────────────
+
+/// No two objects of `ty` or its subtypes share a tuple of `ty.unique`
+/// within a workspace. Judged for each object the commit creates or whose
+/// tuple it changes, against every other object of the final state: those
+/// the commit touches, and the stored ones it neither replaces nor deletes.
+/// A tuple with a missing or `null` member is exempt.
+fn judge_unique(schema: &Schema, st: &Stage<'_>, p: &Principal, ty: &ObjectType) -> Result<()> {
+    let scope: Vec<String> = schema.concrete_kinds(&ty.name);
+    let in_scope: HashSet<&str> = scope.iter().map(String::as_str).collect();
+    let staged: Vec<&Entity> = st.ents.values().flatten().filter(|e| in_scope.contains(e.kind.as_str())).collect();
+    for members in &ty.unique {
+        let tuple = Tuple::new(schema, &scope, members);
+        let mut moved: Vec<(&Entity, Vec<String>)> = staged
+            .iter()
+            .filter_map(|e| {
+                let key = tuple.key(e)?;
+                let before = st.g.get(&e.id).and_then(|b| tuple.key(b));
+                (before.as_ref() != Some(&key)).then_some((*e, key))
+            })
+            .collect();
+        if moved.is_empty() {
+            continue;
+        }
+        moved.sort_by(|a, b| a.0.id.cmp(&b.0.id));
+        let wanted: HashSet<(&str, &[String])> =
+            moved.iter().map(|(e, k)| (e.workspace.as_str(), k.as_slice())).collect();
+        let stored = scope.iter().flat_map(|k| st.g.of_kind(k)).filter(|e| !st.ents.contains_key(&e.id));
+        let mut holders: HashMap<(&str, Vec<String>), Vec<&Entity>> = HashMap::new();
+        for e in staged.iter().copied().chain(stored) {
+            let Some(key) = tuple.key(e) else { continue };
+            if wanted.contains(&(e.workspace.as_str(), key.as_slice())) {
+                holders.entry((e.workspace.as_str(), key)).or_default().push(e);
+            }
+        }
+        for (e, key) in moved {
+            let other = holders
+                .get(&(e.workspace.as_str(), key))
+                .and_then(|hs| hs.iter().filter(|h| h.id != e.id).min_by(|a, b| a.id.cmp(&b.id)));
+            if let Some(other) = other {
+                return Err(Error::violation(
+                    "unique_conflict",
+                    format!(
+                        "{} and {} share unique ({}) of {}",
+                        e.id,
+                        shown(p, other, st.g),
+                        members.join(", "),
+                        ty.name
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One unique tuple, with which of its members are timestamps in each kind
+/// of its scope (a subtype may redeclare a member).
+struct Tuple<'a> {
+    members: &'a [String],
+    timestamps: HashMap<&'a str, Vec<bool>>,
+}
+
+impl<'a> Tuple<'a> {
+    fn new(schema: &Schema, scope: &'a [String], members: &'a [String]) -> Self {
+        let timestamps = scope
+            .iter()
+            .map(|kind| {
+                let ts = members
+                    .iter()
+                    .map(|m| schema.prop_def(kind, m).is_some_and(|d| d.ty == PropType::Timestamp))
+                    .collect();
+                (kind.as_str(), ts)
+            })
+            .collect();
+        Self { members, timestamps }
+    }
+
+    /// The canonical text of `e`'s values for the members, or `None` when
+    /// one is missing or `null` (exempt).
+    fn key(&self, e: &Entity) -> Option<Vec<String>> {
+        let ts = self.timestamps.get(e.kind.as_str());
+        self.members
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                let v = e.props.get(m).filter(|v| !v.is_null())?;
+                Some(canonical(v, ts.is_some_and(|t| t[i])))
+            })
+            .collect()
+    }
+}
+
+/// A value as unique tuples compare it: its text, case-sensitively; a
+/// timestamp as epoch milliseconds, so `2026-01-01` equals its millisecond
+/// value (a string that is no date or date-time stays as written).
+fn canonical(v: &Value, timestamp: bool) -> String {
+    if timestamp && let Some(ms) = v.as_str().and_then(parse_ts) {
+        return ms.to_string();
+    }
+    match v {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+// ── card and inverse_card (section 4.5) ──────────────────────────────────
+
+/// The links of a type a bound counts, at one object.
+#[derive(Clone, Copy)]
+enum End {
+    /// Links that start at the object (`card`).
+    Source,
+    /// Links that end at the object (`inverse_card`).
+    Target,
+    /// Links the object takes part in at either end (`card` of a symmetric type).
+    Either,
+}
+
+impl End {
+    /// The objects of `key` this end counts the link for.
+    fn of(self, key: &LinkKey) -> impl Iterator<Item = &str> {
+        let (from, to) = (key.0.as_str(), key.2.as_str());
+        let ids = match self {
+            End::Source => [Some(from), None],
+            End::Target => [Some(to), None],
+            End::Either => [Some(from), Some(to)],
+        };
+        ids.into_iter().flatten()
+    }
+
+    /// Stored links of `rel` at `id` in `g` (links the reasoner derives never count).
+    fn count(self, g: &Graph, id: &str, rel: &str) -> i64 {
+        let n = |edges: &[(String, String)]| edges.iter().filter(|(r, _)| r == rel).count();
+        let total = match self {
+            End::Source => n(g.out_edges(id)),
+            End::Target => n(g.in_edges(id)),
+            End::Either => n(g.out_edges(id)) + n(g.in_edges(id)),
+        };
+        i64::try_from(total).unwrap_or(i64::MAX)
+    }
+
+    /// May an object of `kind` take part in `lt` at this end? Only such
+    /// objects are held to a minimum. An empty list allows any kind but
+    /// cannot carry a minimum (compile refuses one), so it holds none here.
+    fn allows(self, schema: &Schema, lt: &LinkType, kind: &str) -> bool {
+        let named = |list: &[String]| !list.is_empty() && list.iter().any(|k| schema.kind_is(kind, k));
+        match self {
+            End::Source => named(&lt.from),
+            End::Target => named(&lt.to),
+            End::Either => named(&lt.from) || named(&lt.to),
+        }
+    }
+
+    /// `"{who} would have 3 owns links"`, in the words of this end.
+    fn would_have(self, who: &str, n: i64, rel: &str) -> String {
+        match self {
+            End::Source => format!("{who} would have {n} {rel} links"),
+            End::Target => format!("{who} would be the target of {n} {rel} links"),
+            End::Either => format!("{who} would take part in {n} {rel} links"),
+        }
+    }
+}
+
+/// The bounds of `lt` on the delta of the commit (D3): an object the commit
+/// creates is held to the plain bounds; one that existed before is refused
+/// only when the commit pushes it further past a bound, above the maximum
+/// with more links than before (`card_max`) or below the minimum with fewer
+/// (`card_min`), so an acknowledged violator can be repaired step by step.
+/// Links removed because their other end was deleted count.
+fn judge_card(schema: &Schema, st: &Stage<'_>, p: &Principal, lt: &LinkType) -> Result<()> {
+    let bounds: Vec<(End, &str, Card)> = if lt.symmetric {
+        lt.card.map(|c| (End::Either, "card", c)).into_iter().collect()
+    } else {
+        [(End::Source, "card", lt.card), (End::Target, "inverse_card", lt.inverse_card)]
+            .into_iter()
+            .filter_map(|(end, field, card)| card.map(|c| (end, field, c)))
+            .collect()
+    };
+    let rel = lt.name.as_str();
+    for (end, field, card) in bounds {
+        // Net links of the type the commit adds (+) or removes (-) at each object.
+        let mut delta: BTreeMap<&str, i64> = BTreeMap::new();
+        let added = st.link_put.keys().filter(|k| k.1 == rel && st.g.get_link(&k.0, &k.1, &k.2).is_none());
+        for key in added {
+            for id in end.of(key) {
+                *delta.entry(id).or_default() += 1;
+            }
+        }
+        for key in st.link_del.iter().filter(|k| k.1 == rel) {
+            for id in end.of(key) {
+                *delta.entry(id).or_default() -= 1;
+            }
+        }
+        let mut judged: BTreeSet<&str> = delta.keys().copied().collect();
+        judged.extend(
+            st.ents
+                .values()
+                .flatten()
+                .filter(|e| !st.g.contains(&e.id) && end.allows(schema, lt, &e.kind))
+                .map(|e| e.id.as_str()),
+        );
+        for id in judged {
+            // A deleted object holds no links and is held to no bound.
+            let Some(e) = st.entity(id) else { continue };
+            let created = !st.g.contains(id);
+            let net = delta.get(id).copied().unwrap_or(0);
+            let after = end.count(st.g, id, rel) + net;
+            if let Some(max) = card.max
+                && after > i64::from(max)
+                && (created || net > 0)
+            {
+                let said = end.would_have(shown(p, e, st.g), after, rel);
+                return Err(Error::violation("card_max", format!("{said}; {field} {card} allows at most {max}")));
+            }
+            if after < i64::from(card.min) && (created || net < 0) && end.allows(schema, lt, &e.kind) {
+                let said = end.would_have(shown(p, e, st.g), after, rel);
+                return Err(Error::violation(
+                    "card_min",
+                    format!("{said}; {field} {card} needs at least {}", card.min),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::canonical;
+
+    #[test]
+    fn unique_values_compare_by_canonical_text() {
+        // A timestamp is its instant, written as a date or in milliseconds...
+        assert_eq!(canonical(&json!("2026-01-01"), true), "1767225600000");
+        assert_eq!(canonical(&json!("2026-01-01T00:00:00Z"), true), "1767225600000");
+        assert_eq!(canonical(&json!(1_767_225_600_000_i64), true), "1767225600000");
+        // ...unless it names none, and stays as written.
+        assert_eq!(canonical(&json!("next friday"), true), "next friday");
+        // Everything else is its text, case-sensitively.
+        assert_eq!(canonical(&json!("2026-01-01"), false), "2026-01-01");
+        assert_eq!(canonical(&json!(42), false), "42");
+        assert_eq!(canonical(&json!(true), false), "true");
+        assert_ne!(canonical(&json!("Ada"), false), canonical(&json!("ada"), false));
+    }
+}

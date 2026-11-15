@@ -1,12 +1,16 @@
-//! The typed ontology, stage 1 (docs/design/TYPED.md): what the new
+//! The typed ontology (docs/design/TYPED.md). Stage 1: what the new
 //! declarations leave alone (built-in packages, documents stored before
 //! them), the `date` type where the code coerces and compares by type,
 //! replays that move values stored before a rule (D6), and the writer fence
-//! (D8) on the in-memory store and on PostgreSQL (`pg`, when a test
-//! database is set; see `common`).
+//! (D8). Stage 2: the write judge, per mutation on what a write changes (D3)
+//! and at the end of the commit (D5), with replays left to the older checks
+//! (D6) and refusals that name only what the writer may read (D10). On the
+//! in-memory store and on PostgreSQL (`pg`, when a test database is set; see
+//! `common`).
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
@@ -18,8 +22,8 @@ use onto_core::proposals::ProposalInput;
 use onto_core::schema::{PACKAGES, PropertyDef, TYPED_WRITER};
 use onto_core::store::{MemoryStore, Snapshot, Store, StoreStats, VersionRecord, WRITER_VERSION, WriteBatch};
 use onto_core::{
-    ActionContext, Entity, EntityInput, Error, Event, EventFilter, Mutation, Ontology, OntologyOptions, Principal,
-    Schema, SchemaChangeSet,
+    ActionContext, Entity, EntityInput, EntityPatch, Error, Event, EventFilter, Link, LinkInput, Mutation, Ontology,
+    OntologyOptions, Principal, Provenance, Schema, SchemaChangeSet, SheetMapping,
 };
 
 fn admin() -> Principal {
@@ -289,14 +293,14 @@ patch = { id = "{service}", props = { replicas = 3 } }
     s
 }
 
-/// A memory store that opens holding `.1`: data stored before the schema
-/// in force, which no write of this build judged (a config-mode file change
-/// that adds a range leaves such data, for one).
-struct Seeded(MemoryStore, Vec<Entity>);
+/// A memory store that opens holding `.1` and `.2`: objects and links
+/// stored before the schema in force, which no write of this build judged
+/// (a config-mode file change that adds a range leaves such data, for one).
+struct Seeded(MemoryStore, Vec<Entity>, Vec<Link>);
 
 impl Store for Seeded {
     fn load(&self) -> onto_core::Result<Snapshot> {
-        Ok(Snapshot { entities: self.1.clone(), ..Default::default() })
+        Ok(Snapshot { entities: self.1.clone(), links: self.2.clone(), ..Default::default() })
     }
     fn write(&self, batch: &WriteBatch) -> onto_core::Result<u64> {
         self.0.write(batch)
@@ -349,7 +353,7 @@ fn replays_move_values_stored_before_a_range_was_declared() {
     let legacy = vec![stored_service("a", Some(-5)), stored_service("dup", Some(-5)), stored_service("keep", None)];
     let mut ranged = replica_schema();
     ranged.extend_toml("[object_types.service]\nproperties.replicas = { type = 'int', min = 1 }\n").unwrap();
-    let store = Arc::new(Seeded(MemoryStore::default(), legacy));
+    let store = Arc::new(Seeded(MemoryStore::default(), legacy, Vec::new()));
     let o = Ontology::open(ranged, store, OntologyOptions::default()).unwrap();
     let replicas = |id: &str| o.get(&admin(), id).unwrap().props.get("replicas").cloned();
     assert_eq!(replicas("service:a"), Some(json!(-5)));
@@ -491,7 +495,7 @@ fn renames_judge_the_values_they_move_under_the_new_definition() {
     };
     let mut s = Schema::enterprise();
     s.extend_toml("[object_types.pool]\nproperties.replicas = { type = 'int', min = 1 }\n").unwrap();
-    let store = Arc::new(Seeded(MemoryStore::default(), vec![pool("a", -5), pool("b", 3)]));
+    let store = Arc::new(Seeded(MemoryStore::default(), vec![pool("a", -5), pool("b", 3)], Vec::new()));
     let o = Ontology::open(s, store, OntologyOptions::default()).unwrap();
     let rename = set(json!({ "changes": [ { "op": "rename_object_type", "from": "pool", "to": "fleet" } ] }));
     let plan = o.schema_plan(&admin(), &rename).unwrap();
@@ -525,6 +529,596 @@ fn renames_judge_the_values_they_move_under_the_new_definition() {
         ],
         "{plan:?}"
     );
+}
+
+// ── the write judge (D3, D5, D6, D10; sections 4.3 to 4.6) ───────────────
+
+/// An ontology on `toml` alone (no built-in package).
+fn world(toml: &str) -> Ontology {
+    Ontology::in_memory(Schema::from_toml(toml).expect("schema"))
+}
+
+/// `toml`, opened over objects and links stored before it was in force.
+fn legacy_world(toml: &str, entities: Vec<Entity>, links: Vec<Link>) -> Ontology {
+    let store = Arc::new(Seeded(MemoryStore::default(), entities, links));
+    Ontology::open(Schema::from_toml(toml).expect("schema"), store, OntologyOptions::default()).unwrap()
+}
+
+fn object(props: Value) -> Map<String, Value> {
+    props.as_object().cloned().unwrap_or_default()
+}
+
+/// A stored object of `kind`, holding `props`.
+fn stored(kind: &str, key: &str, props: Value) -> Entity {
+    Entity { id: format!("{kind}:{key}"), kind: kind.into(), props: object(props), ..stored_service(key, None) }
+}
+
+/// A stored link, holding `props`.
+fn stored_link(from: &str, rel: &str, to: &str, props: Value) -> Link {
+    Link {
+        from: from.into(),
+        rel: rel.into(),
+        to: to.into(),
+        props: object(props),
+        workspace: "default".into(),
+        created_at: 1,
+    }
+}
+
+/// A link write carrying `props`.
+fn link_with(from: &str, rel: &str, to: &str, props: Value) -> Mutation {
+    Mutation::Link(LinkInput { from: from.into(), rel: rel.into(), to: to.into(), props: object(props) })
+}
+
+fn upsert(input: EntityInput) -> Mutation {
+    Mutation::Upsert(input)
+}
+
+/// The check name of a refused write.
+fn check_of<T: std::fmt::Debug>(r: onto_core::Result<T>) -> String {
+    let e = r.expect_err("the write is refused");
+    e.check().unwrap_or_else(|| panic!("no check name: {e}")).to_string()
+}
+
+#[test]
+fn value_rules_judge_only_the_values_a_write_changes() {
+    let mut ranged = replica_schema();
+    ranged.extend_toml("[object_types.service]\nproperties.replicas = { type = 'int', min = 1 }\n").unwrap();
+    let store = Arc::new(Seeded(MemoryStore::default(), vec![stored_service("a", Some(-5))], Vec::new()));
+    let o = Ontology::open(ranged, store, OntologyOptions::default()).unwrap();
+    // Re-sending a value stored before the range is not this write's business (D3)...
+    o.upsert(&ctx(), EntityInput::new("service", "a", "Renamed").prop("replicas", -5)).unwrap();
+    assert_eq!(o.get(&admin(), "service:a").unwrap().title, "Renamed");
+    // ...nor is a value that fill_only leaves out...
+    let fill = EntityInput { fill_only: true, ..EntityInput::new("service", "a", "A").prop("replicas", -9) };
+    o.upsert(&ctx(), fill).unwrap();
+    assert_eq!(prop_of(&o, "service:a", "replicas"), Some(json!(-5)));
+    // ...but a value the write changes is, through an upsert or a patch...
+    assert_eq!(check_of(o.upsert(&ctx(), EntityInput::new("service", "a", "A").prop("replicas", -6))), "bad_value");
+    let patch = EntityPatch { id: "service:a".into(), props: object(json!({ "replicas": 0 })), ..Default::default() };
+    assert_eq!(check_of(o.patch(&ctx(), patch)), "bad_value");
+    // ...and so is every value of an object the write creates.
+    assert_eq!(check_of(o.upsert(&ctx(), EntityInput::new("service", "b", "B").prop("replicas", -5))), "bad_value");
+    // A check older than the typed ontology keeps its text, without a check name.
+    let e = o.upsert(&ctx(), EntityInput::new("service", "a", "A").prop("replicas", "many")).unwrap_err();
+    assert_eq!(e.to_string(), r#"invalid: service.replicas must be int of at least 1, got "many""#);
+    assert_eq!(prop_of(&o, "service:a", "replicas"), Some(json!(-5)), "nothing refused was written");
+}
+
+/// Accounts (an enforced unique email, a required handle), a subtype, and
+/// cases unique by `(tracker, number)`.
+const ACCOUNTS: &str = r#"
+[object_types.account]
+unique = [["email"]]
+properties.email = { type = "string" }
+properties.handle = { type = "string", required = true }
+
+[object_types.admin_account]
+extends = "account"
+
+[object_types.case]
+unique = [["tracker", "number"]]
+properties.tracker = { type = "string" }
+properties.number = { type = "int" }
+
+[object_types.release]
+unique = [["shipped"]]
+properties.shipped = { type = "timestamp" }
+"#;
+
+fn account(key: &str, email: impl Into<Value>) -> EntityInput {
+    EntityInput::new("account", key, key).prop("handle", key).prop("email", email)
+}
+
+#[test]
+fn an_update_may_not_remove_a_required_property() {
+    let o = legacy_world(ACCOUNTS, vec![stored("account", "legacy", json!({ "email": "old@x.test" }))], Vec::new());
+    o.upsert(&ctx(), account("ada", "ada@x.test")).unwrap();
+    // A null...
+    let e = o.upsert(&ctx(), EntityInput::new("account", "ada", "ada").prop("handle", Value::Null)).unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "invalid: account.handle is required, so this write may not remove it [check: required_removed]"
+    );
+    // ...a patch's unset...
+    let unset = EntityPatch { id: "account:ada".into(), unset: vec!["handle".into()], ..Default::default() };
+    assert_eq!(check_of(o.patch(&ctx(), unset)), "required_removed");
+    // ...and a replace that leaves it out are refused alike.
+    let replace = EntityInput { replace: true, ..EntityInput::new("account", "ada", "ada").prop("email", "a@y.test") };
+    assert_eq!(check_of(o.upsert(&ctx(), replace)), "required_removed");
+    assert_eq!(prop_of(&o, "account:ada", "handle"), Some(json!("ada")));
+    // A replace that keeps it may drop an optional property.
+    let keep = EntityInput { replace: true, ..EntityInput::new("account", "ada", "ada").prop("handle", "ada") };
+    o.upsert(&ctx(), keep).unwrap();
+    assert_eq!(prop_of(&o, "account:ada", "email"), None);
+    // An object that already lacked it can still be written (D3).
+    o.upsert(&ctx(), EntityInput::new("account", "legacy", "Legacy").prop("email", "new@x.test")).unwrap();
+    // A create needs it, with the text it always had.
+    let e = o.upsert(&ctx(), EntityInput::new("account", "bo", "Bo")).unwrap_err();
+    assert_eq!((e.to_string().as_str(), e.check()), ("invalid: account.handle is required", None));
+}
+
+/// A closed type with an interface, a subtype that inherits `closed`, and
+/// an open type.
+const VAULTS: &str = r#"
+[interfaces.labelled]
+properties.label = { type = "string" }
+
+[object_types.vault]
+closed = true
+implements = ["labelled"]
+properties.code = { type = "string" }
+
+[object_types.safe]
+extends = "vault"
+
+[object_types.shelf]
+"#;
+
+#[test]
+fn closed_types_refuse_properties_they_do_not_declare() {
+    let o = legacy_world(VAULTS, vec![stored("vault", "old", json!({ "color": "red" }))], Vec::new());
+    // Its own and its interfaces' properties, and the row-access ones.
+    let declared = EntityInput::new("vault", "v", "V")
+        .prop("code", "1234")
+        .prop("label", "Main")
+        .prop("visibility", "restricted")
+        .prop("acl", json!(["ada"]));
+    o.upsert(&ctx(), declared).unwrap();
+    let e = o.upsert(&ctx(), EntityInput::new("vault", "v", "V").prop("color", "red")).unwrap_err();
+    assert_eq!(e.to_string(), "invalid: vault.color is not declared, and vault is closed [check: undeclared_property]");
+    // A subtype of a closed type is closed.
+    o.upsert(&ctx(), EntityInput::new("safe", "s", "S").prop("code", "1")).unwrap();
+    assert_eq!(
+        check_of(o.upsert(&ctx(), EntityInput::new("safe", "s", "S").prop("color", "red"))),
+        "undeclared_property"
+    );
+    // An open type takes anything.
+    o.upsert(&ctx(), EntityInput::new("shelf", "x", "X").prop("color", "red")).unwrap();
+    // A legacy value re-sent as it is stored is not judged (D3); a changed one is.
+    o.upsert(&ctx(), EntityInput::new("vault", "old", "Old").prop("color", "red").prop("code", "9")).unwrap();
+    let changed = EntityInput::new("vault", "old", "Old").prop("color", "blue");
+    assert_eq!(check_of(o.upsert(&ctx(), changed)), "undeclared_property");
+    // strict keeps its own refusal, with its text.
+    let strict = OntologyOptions { strict: true, ..Default::default() };
+    let (o, _) = open_memory(Schema::from_toml(VAULTS).unwrap(), strict);
+    let e = o.upsert(&ctx(), EntityInput::new("vault", "v", "V").prop("color", "red")).unwrap_err();
+    assert_eq!(e.to_string(), "invalid: unknown property vault.color (strict schema)");
+}
+
+/// A closed link type with a required and an optional property, an open
+/// one with a ranged property, and provenance link types.
+const TEAMS: &str = r#"
+[object_types.person]
+[object_types.team]
+[object_types.note]
+
+[link_types.member_of]
+from = ["person"]
+to = ["team"]
+closed = true
+properties.since = { type = "date" }
+properties.role = { type = "enum", values = ["lead", "member"], required = true }
+
+[link_types.mentions]
+from = ["note"]
+properties.weight = { type = "float", min = 0, max = 1 }
+
+[link_types.derived_from]
+provenance = true
+closed = true
+
+[link_types.generated_by]
+provenance = true
+properties.run = { type = "string", required = true }
+"#;
+
+#[test]
+fn link_properties_are_judged_after_the_no_op_check() {
+    let objects = vec![
+        stored("person", "ada", json!({})),
+        stored("person", "bo", json!({})),
+        stored("team", "core", json!({})),
+        stored("note", "src", json!({})),
+        stored("note", "run", json!({})),
+    ];
+    let legacy = vec![stored_link("person:bo", "member_of", "team:core", json!({ "role": "boss" }))];
+    let o = legacy_world(TEAMS, objects, legacy);
+    let write = |from: &str, props: Value| o.apply(&ctx(), vec![link_with(from, "member_of", "team:core", props)]);
+    write("person:ada", json!({ "role": "lead", "since": "2026-01-31" })).unwrap();
+    for (props, check) in [
+        (json!({ "role": "boss" }), "bad_value"),
+        (json!({ "role": "lead", "since": "2026-02-30" }), "bad_value"),
+        (json!({ "since": "2026-01-31" }), "required_missing"),
+        (json!({ "role": "lead", "weight": 1 }), "undeclared_property"),
+    ] {
+        assert_eq!(check_of(write("person:ada", props.clone())), check, "{props}");
+    }
+    let e = o.link(&ctx(), "person:ada", "member_of", "team:core").unwrap_err();
+    assert_eq!(e.to_string(), "invalid: link member_of.role is required [check: required_missing]");
+    let e = write("person:ada", json!({ "role": "chief" })).unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        r#"invalid: link member_of.role must be one of lead|member, got "chief" [check: bad_value]"#
+    );
+    // Re-sending a legacy link as it is stored is a no-op, not a refusal;
+    // changing its properties is judged.
+    let revision = o.revision();
+    write("person:bo", json!({ "role": "boss" })).unwrap();
+    assert_eq!(o.revision(), revision, "nothing was written");
+    assert_eq!(check_of(write("person:bo", json!({ "role": "chief" }))), "bad_value");
+    // An open link type takes undeclared names and judges declared ones.
+    let mention = |props: Value| o.apply(&ctx(), vec![link_with("note:src", "mentions", "person:ada", props)]);
+    mention(json!({ "weight": 0.5, "context": "standup" })).unwrap();
+    assert_eq!(check_of(mention(json!({ "weight": 2 }))), "bad_value");
+    // Provenance edges carry no properties: a closed provenance link type
+    // still gets its edge, one that requires a property gets none, and the
+    // write goes through either way.
+    let provenance = Provenance {
+        source: "manual".into(),
+        derived_from: vec!["note:src".into()],
+        generated_by: Some("note:run".into()),
+        ..Default::default()
+    };
+    o.upsert(&ctx(), EntityInput { provenance: Some(provenance), ..EntityInput::new("note", "out", "Out") }).unwrap();
+    let edges: Vec<String> =
+        o.neighbors(&admin(), "note:out", None).unwrap().iter().map(|(rel, e)| format!("{rel} {}", e.id)).collect();
+    assert_eq!(edges, vec!["derived_from note:src"]);
+}
+
+#[test]
+fn unique_tuples_are_judged_over_the_whole_commit() {
+    let duplicates = vec![
+        stored("account", "x1", json!({ "email": "dup@x.test", "handle": "x1" })),
+        stored("account", "x2", json!({ "email": "dup@x.test", "handle": "x2" })),
+    ];
+    let o = legacy_world(ACCOUNTS, duplicates, Vec::new());
+    o.upsert(&ctx(), account("ada", "ada@x.test")).unwrap();
+    // Across commits...
+    let e = o.upsert(&ctx(), account("bo", "ada@x.test")).unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "invalid: account:bo and account:ada share unique (email) of account [check: unique_conflict]"
+    );
+    // ...and within one.
+    let both = vec![upsert(account("cy", "cy@x.test")), upsert(account("di", "cy@x.test"))];
+    assert_eq!(check_of(o.apply(&ctx(), both)), "unique_conflict");
+    assert!(o.get(&admin(), "account:cy").is_err(), "the commit is refused whole");
+    // Two objects may swap their values in one write.
+    o.upsert(&ctx(), account("bo", "bo@x.test")).unwrap();
+    o.apply(&ctx(), vec![upsert(account("ada", "bo@x.test")), upsert(account("bo", "ada@x.test"))]).unwrap();
+    assert_eq!(prop_of(&o, "account:ada", "email"), Some(json!("bo@x.test")));
+    // Values compare case-sensitively.
+    o.upsert(&ctx(), account("cy", "BO@x.test")).unwrap();
+    // A missing or null member exempts the tuple.
+    let unset = vec![
+        upsert(account("e1", Value::Null)),
+        upsert(EntityInput::new("account", "e2", "e2").prop("handle", "e2")),
+        upsert(account("e3", Value::Null)),
+    ];
+    o.apply(&ctx(), unset).unwrap();
+    let case = |key: &str| EntityInput::new("case", key, key).prop("tracker", "jira");
+    o.apply(&ctx(), vec![upsert(case("c1")), upsert(case("c2"))]).unwrap();
+    o.upsert(&ctx(), case("c1").prop("number", 7)).unwrap();
+    assert_eq!(check_of(o.upsert(&ctx(), case("c2").prop("number", 7))), "unique_conflict");
+    // Another workspace is another scope.
+    o.upsert(&ActionContext::new(admin(), "other"), account("eve", "ada@x.test")).unwrap();
+    // Duplicates stored before the tuple bind no write that leaves it alone (D3).
+    o.upsert(&ctx(), account("x1", "dup@x.test").prop("handle", "x1-renamed")).unwrap();
+    assert_eq!(check_of(o.upsert(&ctx(), account("ada", "dup@x.test"))), "unique_conflict");
+}
+
+#[test]
+fn unique_tuples_cover_subtypes_and_compare_instants() {
+    let o = world(ACCOUNTS);
+    o.upsert(&ctx(), account("ada", "ada@x.test")).unwrap();
+    let root = EntityInput::new("admin_account", "root", "Root").prop("handle", "root").prop("email", "ada@x.test");
+    let e = o.upsert(&ctx(), root).unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "invalid: admin_account:root and account:ada share unique (email) of account [check: unique_conflict]"
+    );
+    // A timestamp compares as an instant: 2026-01-01 is its epoch milliseconds.
+    o.upsert(&ctx(), EntityInput::new("release", "r1", "R1").prop("shipped", "2026-01-01")).unwrap();
+    let same = EntityInput::new("release", "r2", "R2").prop("shipped", 1_767_225_600_000_i64);
+    assert_eq!(check_of(o.upsert(&ctx(), same)), "unique_conflict");
+    o.upsert(&ctx(), EntityInput::new("release", "r2", "R2").prop("shipped", "2026-01-02T00:00:00Z")).unwrap();
+}
+
+#[test]
+fn unique_refusals_name_only_objects_the_writer_may_read() {
+    let o = world(ACCOUNTS);
+    let hidden = account("boss", "boss@x.test").prop("visibility", "restricted").prop("acl", json!(["person:boss"]));
+    o.upsert(&ctx(), hidden).unwrap();
+    let eve = ActionContext::new(Principal::member("eve", "default"), "default");
+    let e = o.upsert(&eve, account("eve", "boss@x.test")).unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "invalid: account:eve and another object you cannot read share unique (email) of account \
+         [check: unique_conflict]"
+    );
+    // An admin may read it, and is told which.
+    let e = o.upsert(&ctx(), account("ada", "boss@x.test")).unwrap_err();
+    assert!(e.to_string().contains("account:ada and account:boss share"), "{e}");
+}
+
+/// Tickets that belong to exactly one project (at most two per project),
+/// have at most one watcher, one assignee that a new one replaces, and
+/// people with at most two peers.
+const PROJECTS: &str = r#"
+[object_types.project]
+[object_types.ticket]
+[object_types.person]
+
+[link_types.belongs_to]
+from = ["ticket"]
+to = ["project"]
+card = "1"
+inverse_card = "0..2"
+
+[link_types.watched_by]
+from = ["ticket"]
+to = ["person"]
+card = "0..1"
+
+[link_types.assigned_to]
+from = ["ticket"]
+to = ["person"]
+cardinality = "one"
+card = "0..1"
+
+[link_types.peer]
+from = ["person"]
+to = ["person"]
+symmetric = true
+card = "0..2"
+"#;
+
+fn new(kind: &str, key: &str) -> Mutation {
+    upsert(EntityInput::new(kind, key, key))
+}
+
+#[test]
+fn a_card_maximum_refuses_the_extra_link_where_cardinality_one_replaces() {
+    let o = world(PROJECTS);
+    let ticket = upsert(EntityInput::new("ticket", "t", "T").link("belongs_to", "project:p"));
+    o.apply(&ctx(), vec![new("project", "p"), new("person", "ada"), new("person", "bo"), ticket]).unwrap();
+    o.link(&ctx(), "ticket:t", "watched_by", "person:ada").unwrap();
+    let e = o.link(&ctx(), "ticket:t", "watched_by", "person:bo").unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "invalid: ticket:t would have 2 watched_by links; card 0..1 allows at most 1 [check: card_max]"
+    );
+    // cardinality = "one" keeps replacing the old link.
+    o.link(&ctx(), "ticket:t", "assigned_to", "person:ada").unwrap();
+    o.link(&ctx(), "ticket:t", "assigned_to", "person:bo").unwrap();
+    let assignees = o.neighbors(&admin(), "ticket:t", Some("assigned_to")).unwrap();
+    assert_eq!(assignees.iter().map(|(_, e)| e.id.as_str()).collect::<Vec<_>>(), vec!["person:bo"]);
+}
+
+#[test]
+fn a_card_minimum_is_met_by_links_written_with_the_object() {
+    let o = world(PROJECTS);
+    o.apply(&ctx(), vec![new("project", "p"), new("project", "q")]).unwrap();
+    let e = o.upsert(&ctx(), EntityInput::new("ticket", "t", "T")).unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "invalid: ticket:t would have 0 belongs_to links; card 1 needs at least 1 [check: card_min]"
+    );
+    // The object arrives with its link in one upsert...
+    o.upsert(&ctx(), EntityInput::new("ticket", "t", "T").link("belongs_to", "project:p")).unwrap();
+    // ...or in the same apply.
+    o.apply(&ctx(), vec![new("ticket", "u"), Mutation::Link(LinkInput::new("ticket:u", "belongs_to", "project:q"))])
+        .unwrap();
+    // A second link is above the maximum, removing the only one below the minimum...
+    assert_eq!(check_of(o.link(&ctx(), "ticket:t", "belongs_to", "project:q")), "card_max");
+    assert_eq!(check_of(o.unlink(&ctx(), "ticket:t", "belongs_to", "project:p")), "card_min");
+    // ...and moving it in one write is neither.
+    let unlink = Mutation::Unlink(LinkInput::new("ticket:t", "belongs_to", "project:p"));
+    o.apply(&ctx(), vec![unlink, Mutation::Link(LinkInput::new("ticket:t", "belongs_to", "project:q"))]).unwrap();
+    // A delete that takes away a link an object needs is refused; deleting
+    // the object that needs it is not.
+    let e = o.delete(&ctx(), "project:q").unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "invalid: ticket:t would have 0 belongs_to links; card 1 needs at least 1 [check: card_min]"
+    );
+    o.apply(&ctx(), vec![Mutation::Delete(onto_core::EntityRef { id: "ticket:t".into() })]).unwrap();
+    o.apply(&ctx(), vec![Mutation::Delete(onto_core::EntityRef { id: "ticket:u".into() })]).unwrap();
+    o.delete(&ctx(), "project:q").unwrap();
+}
+
+#[test]
+fn inverse_card_bounds_the_links_that_end_at_an_object() {
+    let o = world(PROJECTS);
+    o.upsert(&ctx(), EntityInput::new("project", "p", "P")).unwrap();
+    for key in ["t1", "t2"] {
+        o.upsert(&ctx(), EntityInput::new("ticket", key, key).link("belongs_to", "project:p")).unwrap();
+    }
+    let e = o.upsert(&ctx(), EntityInput::new("ticket", "t3", "t3").link("belongs_to", "project:p")).unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "invalid: project:p would be the target of 3 belongs_to links; inverse_card 0..2 allows at most 2 \
+         [check: card_max]"
+    );
+}
+
+#[test]
+fn a_symmetric_card_counts_links_at_either_end() {
+    let o = world(PROJECTS);
+    o.apply(&ctx(), ["a", "b", "c", "z"].map(|k| new("person", k)).to_vec()).unwrap();
+    // A symmetric link is stored with the smaller id first: z ends both.
+    o.link(&ctx(), "person:z", "peer", "person:a").unwrap();
+    o.link(&ctx(), "person:b", "peer", "person:z").unwrap();
+    let e = o.link(&ctx(), "person:c", "peer", "person:z").unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "invalid: person:z would take part in 3 peer links; card 0..2 allows at most 2 [check: card_max]"
+    );
+    o.link(&ctx(), "person:a", "peer", "person:c").unwrap();
+    assert_eq!(check_of(o.link(&ctx(), "person:a", "peer", "person:b")), "card_max");
+}
+
+#[test]
+fn an_acknowledged_violator_can_be_repaired_step_by_step() {
+    let objects = vec![
+        stored("project", "p1", json!({})),
+        stored("project", "p2", json!({})),
+        stored("project", "p3", json!({})),
+        stored("ticket", "over", json!({})),
+        stored("ticket", "orphan", json!({})),
+    ];
+    let links = ["p1", "p2", "p3"]
+        .iter()
+        .map(|p| stored_link("ticket:over", "belongs_to", &format!("project:{p}"), json!({})))
+        .collect();
+    let o = legacy_world(PROJECTS, objects, links);
+    // Writes that leave their links alone are not judged by the bounds (D3).
+    o.upsert(&ctx(), EntityInput::new("ticket", "over", "Over")).unwrap();
+    o.upsert(&ctx(), EntityInput::new("ticket", "orphan", "Orphan")).unwrap();
+    // A delete that removes one of three links moves toward the maximum...
+    o.delete(&ctx(), "project:p3").unwrap();
+    // ...adding one moves away from it...
+    o.upsert(&ctx(), EntityInput::new("project", "p3", "P3")).unwrap();
+    assert_eq!(check_of(o.link(&ctx(), "ticket:over", "belongs_to", "project:p3")), "card_max");
+    // ...and an unlink repairs it.
+    o.unlink(&ctx(), "ticket:over", "belongs_to", "project:p2").unwrap();
+    // Below the minimum, a link is a repair.
+    o.link(&ctx(), "ticket:orphan", "belongs_to", "project:p2").unwrap();
+}
+
+#[test]
+fn dry_runs_report_the_commit_end_refusals() {
+    let o = world(ACCOUNTS);
+    let columns = [("email", "email"), ("handle", "handle")];
+    let mapping = SheetMapping {
+        kind: "account".into(),
+        key: Some("id".into()),
+        properties: columns.iter().map(|(c, p)| (c.to_string(), p.to_string())).collect::<BTreeMap<_, _>>(),
+        ..Default::default()
+    };
+    let csv = "id,handle,email\na,a,same@x.test\nb,b,same@x.test\n";
+    let dry = o.ingest_sheet(&ctx(), csv, &mapping, true).unwrap_err();
+    assert_eq!(dry.check(), Some("unique_conflict"), "{dry}");
+    let real = o.ingest_sheet(&ctx(), csv, &mapping, false).unwrap_err();
+    assert_eq!(real.to_string(), dry.to_string());
+    assert!(o.get(&admin(), "account:a").is_err(), "nothing was written");
+}
+
+/// Tickets that are closed, unique by number and need an owner, links
+/// with a required role and at most one project, and an action that gives
+/// a ticket an owner.
+const REPLAYED: &str = r#"
+[object_types.project]
+
+[object_types.ticket]
+closed = true
+unique = [["number"]]
+properties.number = { type = "int" }
+properties.owner = { type = "string", required = true }
+
+[link_types.belongs_to]
+from = ["ticket"]
+to = ["project"]
+closed = true
+card = "0..1"
+properties.role = { type = "enum", values = ["main"], required = true }
+
+[action_types.claim]
+description = "Give a ticket an owner."
+risk = "low"
+parameters.ticket = { type = "entity", kinds = ["ticket"], required = true }
+
+[[action_types.claim.effects]]
+patch = { id = "{ticket}", props = { owner = "ada" } }
+"#;
+
+/// Two tickets that break the new rules of [`REPLAYED`] between them (the
+/// same number, an undeclared property, a legacy link without its role),
+/// plus `more`.
+fn replayed_world(more: Vec<Entity>) -> Ontology {
+    let mut objects = vec![
+        stored("project", "p1", json!({})),
+        stored("project", "p2", json!({})),
+        stored("ticket", "keep", json!({ "number": 1, "owner": "kim" })),
+        stored("ticket", "dup", json!({ "number": 1, "owner": "dan", "color": "red" })),
+    ];
+    objects.extend(more);
+    let links = vec![
+        stored_link("ticket:keep", "belongs_to", "project:p1", json!({ "role": "main" })),
+        stored_link("ticket:dup", "belongs_to", "project:p2", json!({})),
+    ];
+    legacy_world(REPLAYED, objects, links)
+}
+
+#[test]
+fn merges_are_not_judged_by_the_new_rules() {
+    let o = replayed_world(Vec::new());
+    // A write would be refused: the moved link lacks its role (and breaks card)...
+    let moved = vec![link_with("ticket:keep", "belongs_to", "project:p2", json!({}))];
+    assert_eq!(check_of(o.apply(&ctx(), moved)), "required_missing");
+    // ...but a merge moves stored data (D6).
+    o.merge(&ctx(), "ticket:keep", "ticket:dup").unwrap();
+    assert_eq!(prop_of(&o, "ticket:keep", "color"), Some(json!("red")));
+    let projects = o.neighbors(&admin(), "ticket:keep", Some("belongs_to")).unwrap();
+    assert_eq!(projects.len(), 2);
+    let merged =
+        o.events(&admin(), &EventFilter { action: Some("entity.merge".into()), ..Default::default() }).unwrap();
+    assert_eq!(merged[0].intent.as_deref(), Some("entity.merge"));
+}
+
+#[test]
+fn undo_is_not_judged_by_the_new_rules() {
+    // A ticket stored before `owner` was required.
+    let o = replayed_world(vec![stored("ticket", "lone", json!({ "number": 2 }))]);
+    let params = json!({ "ticket": "ticket:lone" }).as_object().cloned().unwrap();
+    let r = o.apply_action(&ctx(), "claim", &params, ApplyOptions::default()).unwrap();
+    let owner = prop_of(&o, "ticket:lone", "owner");
+    assert_eq!((r.status.as_str(), owner), ("applied", Some(json!("ada"))), "{:?}", r.reason);
+    // The inverse unsets the owner the action added: a write would be refused...
+    let unset = EntityPatch { id: "ticket:lone".into(), unset: vec!["owner".into()], ..Default::default() };
+    assert_eq!(check_of(o.patch(&ctx(), unset)), "required_removed");
+    // ...an undo restores what was stored (D6).
+    o.undo_action(&ctx(), &r.id, false).unwrap();
+    assert_eq!(prop_of(&o, "ticket:lone", "owner"), None);
+    let undone = o.events(&admin(), &EventFilter { action: Some("action.undo".into()), ..Default::default() }).unwrap();
+    assert_eq!(undone[0].intent.as_deref(), Some("action.undo"));
+}
+
+#[test]
+fn schema_migrations_are_not_judged_by_the_new_rules() {
+    let o = replayed_world(Vec::new());
+    // The mover re-creates both tickets and their links under the new kind.
+    let rename = set(json!({ "changes": [ { "op": "rename_object_type", "from": "ticket", "to": "issue" } ] }));
+    let plan = o.schema_plan(&admin(), &rename).unwrap();
+    assert!(plan.applicable(), "{plan:?}");
+    o.schema_apply(&ctx(), rename).unwrap();
+    assert_eq!(prop_of(&o, "issue:keep", "number"), prop_of(&o, "issue:dup", "number"));
+    assert_eq!(prop_of(&o, "issue:dup", "color"), Some(json!("red")));
+    assert_eq!(o.neighbors(&admin(), "issue:dup", Some("belongs_to")).unwrap().len(), 1);
+    // Writes after it are judged again.
+    let changed = EntityInput::new("issue", "dup", "dup").prop("color", "blue");
+    assert_eq!(check_of(o.upsert(&ctx(), changed)), "undeclared_property");
 }
 
 // ── the writer fence (D8) ────────────────────────────────────────────────
@@ -719,5 +1313,30 @@ mod pg {
         exec(&pg, "UPDATE %S%.head SET min_writer = 1");
         o.upsert(&ctx(), EntityInput::new("service", "s", "S")).unwrap();
         assert_eq!(o.store().min_writer().unwrap(), 1);
+    }
+
+    #[test]
+    fn the_write_judge_holds_across_processes() {
+        let Some(pg) = TestTenant::new("typed_judge") else { return };
+        let schema = Schema::from_toml(&format!("{ACCOUNTS}{PROJECTS}")).unwrap();
+        let o = pg.open(schema.clone(), OntologyOptions::default());
+        o.upsert(&ctx(), account("ada", "ada@x.test")).unwrap();
+        // Another process judges against what the first one stored...
+        let other = pg.open(schema, OntologyOptions::default());
+        assert_eq!(check_of(other.upsert(&ctx(), account("bo", "ada@x.test"))), "unique_conflict");
+        assert_eq!(check_of(other.upsert(&ctx(), EntityInput::new("ticket", "t", "T"))), "card_min");
+        let ticket = upsert(EntityInput::new("ticket", "t", "T").link("belongs_to", "project:p"));
+        other.apply(&ctx(), vec![new("project", "p"), ticket]).unwrap();
+        other.upsert(&ctx(), account("bo", "bo@x.test")).unwrap();
+        // ...and a write that raced it is judged again on the caught-up graph.
+        assert_eq!(check_of(o.upsert(&ctx(), account("cy", "bo@x.test"))), "unique_conflict");
+        assert_eq!(check_of(o.delete(&ctx(), "project:p")), "card_min");
+        let removed = EntityInput::new("account", "ada", "ada").prop("handle", Value::Null);
+        assert_eq!(check_of(o.upsert(&ctx(), removed)), "required_removed");
+        // Nothing refused was stored.
+        let fresh = pg.open(Schema::from_toml(&format!("{ACCOUNTS}{PROJECTS}")).unwrap(), OntologyOptions::default());
+        assert!(fresh.get(&admin(), "account:cy").is_err());
+        assert_eq!(prop_of(&fresh, "account:ada", "handle"), Some(json!("ada")));
+        assert_eq!(fresh.neighbors(&admin(), "ticket:t", Some("belongs_to")).unwrap().len(), 1);
     }
 }

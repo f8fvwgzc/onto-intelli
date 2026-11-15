@@ -1676,7 +1676,7 @@ impl Ontology {
             replay: true,
             ..Default::default()
         };
-        self.apply_inner(ctx, muts, extra)?;
+        self.apply_inner(&crate::engine::replay_ctx(ctx, "action.undo"), muts, extra)?;
         Ok(r)
     }
 }

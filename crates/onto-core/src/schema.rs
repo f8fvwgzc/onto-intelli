@@ -373,6 +373,11 @@ pub const TYPED_WRITER: i32 = 2;
 /// Longest `instruction` on an object type or link type, in characters.
 pub const MAX_INSTRUCTION_CHARS: usize = 1000;
 
+/// The engine-defined row-access properties connectors attach. Every
+/// closed type accepts them without declaring them (docs/design/TYPED.md
+/// section 4.4).
+pub const ROW_ACCESS_PROPS: [&str; 2] = ["visibility", "acl"];
+
 /// Default for [`Backing::max_rows`].
 pub const DEFAULT_MAX_ROWS: usize = 100_000;
 
@@ -605,6 +610,40 @@ impl LinkType {
             || self.card.is_some()
             || self.inverse_card.is_some()
             || !self.instruction.is_empty()
+    }
+
+    /// Judge the full property map of a link being written (a link write
+    /// replaces its properties; docs/design/TYPED.md section 4.5): every
+    /// non-null value fits its declaration (`[check: bad_value]`), every
+    /// required property is present (`[check: required_missing]`), and a
+    /// closed link type refuses undeclared names (`[check:
+    /// undeclared_property]`). A link type without `properties` that is not
+    /// closed accepts any map, as before.
+    pub fn check_props(&self, props: &Map<String, Value>) -> Result<()> {
+        let rel = &self.name;
+        for (name, value) in props {
+            match self.properties.get(name) {
+                None if self.closed => {
+                    return Err(Error::violation(
+                        "undeclared_property",
+                        format!("link {rel}.{name} is not declared, and link type {rel} is closed"),
+                    ));
+                }
+                Some(def) if !def.accepts(value) => {
+                    return Err(Error::violation(
+                        "bad_value",
+                        format!("link {rel}.{name} must be {}, got {value}", def.expected()),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        for (name, def) in &self.properties {
+            if def.required && props.get(name).is_none_or(Value::is_null) {
+                return Err(Error::violation("required_missing", format!("link {rel}.{name} is required")));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1508,8 +1547,13 @@ impl Schema {
     }
 
     /// Check a write's input: the kind (under `strict`), the state, every
-    /// non-null property value, and on create the required properties. A
-    /// value refused by a typed-ontology rule carries `[check: bad_value]`.
+    /// non-null property value, on a closed kind every property name, and on
+    /// create the required properties. A value refused by a typed-ontology
+    /// rule carries `[check: bad_value]`, an undeclared property of a closed
+    /// kind `[check: undeclared_property]`. Connector sync pre-validates its
+    /// rows with it; the engine judges only what a write changes (D3), with
+    /// [`check_write_input`](Self::check_write_input),
+    /// [`judge_value`](Self::judge_value) and the required checks.
     pub fn validate_entity(
         &self,
         kind: &str,
@@ -1547,6 +1591,45 @@ impl Schema {
         strict: bool,
         replay: bool,
     ) -> Result<()> {
+        self.check_kind_and_state(kind, state, strict)?;
+        for (name, value) in props {
+            if value.is_null() {
+                continue;
+            }
+            self.check_known(kind, name, strict)?;
+            self.judge_value(kind, name, value, replay)?;
+        }
+        if creating {
+            self.check_required(kind, props)?;
+        }
+        Ok(())
+    }
+
+    /// The checks of a write's input that do not depend on the stored
+    /// object, kept exactly as they were before the typed ontology: the kind
+    /// (under `strict`), the state, and under `strict` every non-null
+    /// property name, whether or not the write changes its value. The
+    /// values themselves are judged once the write is merged
+    /// ([`judge_value`](Self::judge_value), docs/design/TYPED.md D3).
+    pub fn check_write_input(
+        &self,
+        kind: &str,
+        state: Option<&str>,
+        props: &Map<String, Value>,
+        strict: bool,
+    ) -> Result<()> {
+        self.check_kind_and_state(kind, state, strict)?;
+        for (name, value) in props {
+            if !value.is_null() {
+                self.check_known(kind, name, strict)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// An unknown kind is refused under `strict`; a state must be one of the
+    /// kind's states when it declares any.
+    fn check_kind_and_state(&self, kind: &str, state: Option<&str>, strict: bool) -> Result<()> {
         let Some(ty) = self.object_types.get(kind) else {
             return if strict {
                 Err(Error::invalid(format!("unknown entity kind '{kind}' (strict schema)")))
@@ -1563,34 +1646,81 @@ impl Schema {
                 ty.states.join(", ")
             )));
         }
-        for (name, value) in props {
-            if value.is_null() {
-                continue;
+        Ok(())
+    }
+
+    /// Under `strict`, a property the kind does not declare is refused.
+    fn check_known(&self, kind: &str, name: &str, strict: bool) -> Result<()> {
+        if strict && self.prop_def(kind, name).is_none() {
+            return Err(Error::invalid(format!("unknown property {kind}.{name} (strict schema)")));
+        }
+        Ok(())
+    }
+
+    /// Judge a non-null value that a write sets or changes on `kind`
+    /// (docs/design/TYPED.md D3). It must fit its definition: a refusal by a
+    /// rule older than the typed ontology keeps its text, one by a range, an
+    /// element type or `date` carries `[check: bad_value]`. On a
+    /// [closed](Self::is_closed) kind a property that neither the type, its
+    /// ancestors nor its interfaces declare is refused with `[check:
+    /// undeclared_property]`, except the row-access properties
+    /// ([`ROW_ACCESS_PROPS`]). A replay (D6) is judged by the older rules
+    /// alone.
+    pub fn judge_value(&self, kind: &str, name: &str, value: &Value, replay: bool) -> Result<()> {
+        let Some(def) = self.prop_def(kind, name) else {
+            if !replay && !ROW_ACCESS_PROPS.contains(&name) && self.is_closed(kind) {
+                return Err(Error::violation(
+                    "undeclared_property",
+                    format!("{kind}.{name} is not declared, and {kind} is closed"),
+                ));
             }
-            let Some(def) = self.prop_def(kind, name) else {
-                if strict {
-                    return Err(Error::invalid(format!("unknown property {kind}.{name} (strict schema)")));
-                }
-                continue;
-            };
-            let fits = if replay { def.accepts_untyped(value) } else { def.accepts(value) };
-            if !fits {
-                let msg = format!("{kind}.{name} must be {}, got {value}", def.expected());
-                return Err(if def.refused_by_typed_rule(value) {
-                    Error::violation("bad_value", msg)
-                } else {
-                    Error::invalid(msg)
-                });
+            return Ok(());
+        };
+        let fits = if replay { def.accepts_untyped(value) } else { def.accepts(value) };
+        if fits {
+            return Ok(());
+        }
+        let msg = format!("{kind}.{name} must be {}, got {value}", def.expected());
+        Err(if def.refused_by_typed_rule(value) { Error::violation("bad_value", msg) } else { Error::invalid(msg) })
+    }
+
+    /// Is `kind` closed: does it or an ancestor declare `closed`
+    /// (docs/design/TYPED.md section 4.4)?
+    pub fn is_closed(&self, kind: &str) -> bool {
+        self.type_chain(kind).iter().any(|t| t.closed)
+    }
+
+    /// An object a write creates holds every required property of its kind
+    /// (the check older than the typed ontology, with its text).
+    pub fn check_required(&self, kind: &str, props: &Map<String, Value>) -> Result<()> {
+        for (name, def) in self.all_props(kind) {
+            if def.required && props.get(name).is_none_or(Value::is_null) {
+                return Err(Error::invalid(format!("{kind}.{name} is required")));
             }
         }
-        if creating {
-            for (name, def) in self.all_props(kind) {
-                if def.required && props.get(name).is_none_or(Value::is_null) {
-                    return Err(Error::invalid(format!("{kind}.{name} is required")));
-                }
+        Ok(())
+    }
+
+    /// An update keeps every required property the object held `before`
+    /// (docs/design/TYPED.md section 4.6), however `after` lost it: a
+    /// `null`, a patch `unset` or a `replace` that omits it. Refused with
+    /// `[check: required_removed]`. An object that already lacked one can
+    /// still be written (D3).
+    pub fn check_required_kept(
+        &self,
+        kind: &str,
+        before: &Map<String, Value>,
+        after: &Map<String, Value>,
+    ) -> Result<()> {
+        let held = |props: &Map<String, Value>, name: &str| props.get(name).is_some_and(|v| !v.is_null());
+        for (name, def) in self.all_props(kind) {
+            if def.required && held(before, name) && !held(after, name) {
+                return Err(Error::violation(
+                    "required_removed",
+                    format!("{kind}.{name} is required, so this write may not remove it"),
+                ));
             }
         }
-        let _ = ty;
         Ok(())
     }
 
@@ -2431,5 +2561,67 @@ mod tests {
             assert_eq!(s.min_writer(), Some(TYPED_WRITER), "{extra}");
         }
         assert!(!Schema::from_toml(base).unwrap().uses_typed_features());
+    }
+
+    fn map(v: Value) -> Map<String, Value> {
+        v.as_object().cloned().unwrap()
+    }
+
+    #[test]
+    fn changed_values_are_judged_by_closed_kinds_and_kept_requirements() {
+        let s = Schema::from_toml(
+            "[interfaces.i]\nproperties.label = { type = 'string' }\n\
+             [object_types.a]\nclosed = true\nimplements = ['i']\n\
+             properties.n = { type = 'int', min = 1, required = true }\n\
+             [object_types.b]\nextends = 'a'\n[object_types.open]\n",
+        )
+        .unwrap();
+        assert!(s.is_closed("a") && s.is_closed("b") && !s.is_closed("open") && !s.is_closed("missing"));
+        // Declared by an interface, or engine-defined: accepted on a closed kind.
+        for (name, value) in [("label", json!("x")), ("visibility", json!("restricted")), ("acl", json!(["ada"]))] {
+            s.judge_value("b", name, &value, false).unwrap();
+        }
+        let e = s.judge_value("b", "colour", &json!("red"), false).unwrap_err();
+        assert_eq!(e.to_string(), "invalid: b.colour is not declared, and b is closed [check: undeclared_property]");
+        s.judge_value("open", "colour", &json!("red"), false).unwrap();
+        assert_eq!(s.judge_value("a", "n", &json!(0), false).unwrap_err().check(), Some("bad_value"));
+        // A replay is judged by the older rules alone (D6).
+        s.judge_value("b", "colour", &json!("red"), true).unwrap();
+        s.judge_value("a", "n", &json!(0), true).unwrap();
+        assert!(s.judge_value("a", "n", &json!("x"), true).is_err());
+        // Required on update: held before and gone after is refused; an
+        // object that already lacked it is left alone (D3).
+        let e = s.check_required_kept("a", &map(json!({ "n": 2 })), &Map::new()).unwrap_err();
+        assert_eq!(e.check(), Some("required_removed"));
+        s.check_required_kept("a", &Map::new(), &Map::new()).unwrap();
+        // Connector rows are pre-validated with the closed check too.
+        let row = map(json!({ "n": 1, "colour": "red" }));
+        assert_eq!(s.validate_entity("a", None, &row, true, false).unwrap_err().check(), Some("undeclared_property"));
+        s.validate_replayed_entity("a", None, &row, true, false).unwrap();
+    }
+
+    #[test]
+    fn link_property_maps_are_judged_whole() {
+        let s = Schema::from_toml(
+            "[object_types.a]\n[link_types.r]\nfrom = ['a']\nto = ['a']\nclosed = true\n\
+             properties.since = { type = 'date' }\n\
+             properties.role = { type = 'enum', values = ['lead'], required = true }\n\
+             [link_types.open]\nfrom = ['a']\nto = ['a']\n",
+        )
+        .unwrap();
+        let r = s.link_type("r").unwrap();
+        r.check_props(&map(json!({ "role": "lead", "since": "2026-01-31" }))).unwrap();
+        r.check_props(&map(json!({ "role": "lead", "since": null }))).unwrap();
+        for (props, check) in [
+            (json!({ "role": "boss" }), "bad_value"),
+            (json!({ "role": "lead", "since": "2026-02-30" }), "bad_value"),
+            (json!({ "since": "2026-01-31" }), "required_missing"),
+            (json!({ "role": null }), "required_missing"),
+            (json!({ "role": "lead", "weight": 1 }), "undeclared_property"),
+        ] {
+            assert_eq!(r.check_props(&map(props.clone())).unwrap_err().check(), Some(check), "{props}");
+        }
+        // Without properties and not closed: any map, as before.
+        s.link_type("open").unwrap().check_props(&map(json!({ "anything": [1, 2] }))).unwrap();
     }
 }

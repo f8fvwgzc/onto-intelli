@@ -24,6 +24,8 @@ use crate::text::TextIndex;
 use crate::time::{fmt_ts, new_id, now_ms};
 use crate::{Error, Result};
 
+#[path = "engine_judge.rs"]
+mod judge;
 #[path = "engine_sync.rs"]
 mod sync;
 pub use sync::SyncReport;
@@ -238,9 +240,11 @@ pub(crate) struct Extra {
     /// that declares them (a schema version, a proposal), is stored.
     pub min_writer: Option<i32>,
     /// The mutations replay stored data (a schema migration, an action
-    /// undo, an entity merge): the typed ontology's value rules are skipped,
-    /// every older check still applies (docs/design/TYPED.md D6). Set only
-    /// by those paths, never from a request.
+    /// undo, an entity merge): the typed ontology's write rules are skipped
+    /// (its value rules, `required_removed`, `closed`, link properties,
+    /// `unique` and the link-count bounds), every older check still applies
+    /// (docs/design/TYPED.md D6). Set only by those paths, never from a
+    /// request.
     pub replay: bool,
 }
 
@@ -1321,7 +1325,7 @@ impl Ontology {
             replay: true,
             ..Default::default()
         };
-        let res = self.apply_inner(ctx, muts, extra)?;
+        let res = self.apply_inner(&replay_ctx(ctx, "entity.merge"), muts, extra)?;
         Ok(MergeResult { kept: keep, merged: dup, links_moved: moved, revision: res.revision })
     }
 
@@ -1369,6 +1373,7 @@ impl Ontology {
         for m in muts {
             events.append(&mut self.stage(schema, ctx, &mut st, m, now, &mut touched)?);
         }
+        judge::judge_commit(schema, &st, &ctx.principal)?;
         let staged = st.finish(events, touched);
         Ok((staged.batch, staged.touched))
     }
@@ -1398,6 +1403,8 @@ impl Ontology {
                     }
                 }
             }
+            // Counts and unique tuples are judged over the final staged state (D5).
+            judge::judge_commit(&schema, &st, &ctx.principal)?;
             st.finish(events, touched)
         };
         let mut staged = staged;
@@ -1682,12 +1689,9 @@ impl Ontology {
                 {
                     return Err(Error::Conflict(format!("{id} already exists as a {}", ex.kind)));
                 }
-                let (state, creating) = (input.state.as_deref(), existing.is_none());
-                if st.replay {
-                    schema.validate_replayed_entity(&kind, state, &input.props, creating, strict)?;
-                } else {
-                    schema.validate_entity(&kind, state, &input.props, creating, strict)?;
-                }
+                // The kind, the state and strict's property names are judged
+                // on the input, as before; values once the write is merged (D3).
+                schema.check_write_input(&kind, input.state.as_deref(), &input.props, strict)?;
                 let provenance = input.provenance.clone().map(|mut p| {
                     if p.at == 0 {
                         p.at = now;
@@ -1782,6 +1786,8 @@ impl Ontology {
                         Vec::new(),
                     ),
                 };
+                // The stage still holds the object as it was before this write.
+                judge_upsert(schema, st.entity(&id), &entity, st.replay)?;
                 let mut events = Vec::new();
                 if action == "entity.create" || !changed.is_empty() {
                     let derived = entity.provenance.as_ref().map(|p| p.derived_from.clone()).unwrap_or_default();
@@ -1803,11 +1809,15 @@ impl Ontology {
                         edges.push(("generated_by", gb));
                     }
                     for (rel, target) in edges {
-                        let ok = schema.link_type(rel).is_some()
-                            && st.entity(target).is_some_and(|t| {
-                                st.entity(&id)
-                                    .is_some_and(|me| schema.validate_link(&me.kind, rel, &t.kind, strict).is_ok())
-                            });
+                        // The edge carries no properties: a provenance link type
+                        // that requires some gets no edge, rather than failing
+                        // the write that names its provenance.
+                        let ok =
+                            schema.link_type(rel).is_some_and(|lt| st.replay || lt.check_props(&Map::new()).is_ok())
+                                && st.entity(target).is_some_and(|t| {
+                                    st.entity(&id)
+                                        .is_some_and(|me| schema.validate_link(&me.kind, rel, &t.kind, strict).is_ok())
+                                });
                         if ok {
                             events.extend(self.stage_link(
                                 schema,
@@ -1961,6 +1971,13 @@ impl Ontology {
         if existing.as_ref().is_some_and(|l| l.props == input.props) {
             return Ok(Vec::new());
         }
+        // Link properties are judged after the no-op check, so re-sending an
+        // identical legacy link is not refused; replays are not judged (D6).
+        if let Some(l) = lt
+            && !st.replay
+        {
+            l.check_props(&input.props)?;
+        }
         let mut events = Vec::new();
         if lt.is_some_and(|l| l.cardinality == Cardinality::One) {
             for k in st.out_keys(&from, &base) {
@@ -1998,6 +2015,41 @@ impl Ontology {
         ));
         Ok(events)
     }
+}
+
+/// The per-mutation value rules of an upsert, judged on the merged object
+/// against the object `before` the write (docs/design/TYPED.md D3): every
+/// property of an object the write creates, and for an update only the
+/// properties whose value it adds or changes ([`Schema::judge_value`]). A
+/// created object holds its required properties; an update keeps those the
+/// object held (section 4.6), except in a replay (D6).
+fn judge_upsert(schema: &Schema, before: Option<&Entity>, after: &Entity, replay: bool) -> Result<()> {
+    for (name, value) in &after.props {
+        if before.is_some_and(|b| b.props.get(name) == Some(value)) {
+            continue;
+        }
+        schema.judge_value(&after.kind, name, value, replay)?;
+    }
+    match before {
+        None => schema.check_required(&after.kind, &after.props),
+        Some(b) if !replay => schema.check_required_kept(&after.kind, &b.props, &after.props),
+        Some(_) => Ok(()),
+    }
+}
+
+/// The intents of the writes that replay stored data: schema migrations,
+/// action undo and entity merge (docs/design/TYPED.md D6). Those paths
+/// commit with `Extra::replay` set, which is what the judge reads: an
+/// intent is any caller's to set, so it never decides what is judged.
+pub(crate) const REPLAY_INTENTS: [&str; 3] = [crate::changes::MIGRATION_INTENT, "action.undo", "entity.merge"];
+
+/// `ctx` for a replay (one of [`REPLAY_INTENTS`]): its own intent when the
+/// caller set one, else `intent`, so events record what the write was.
+pub(crate) fn replay_ctx(ctx: &ActionContext, intent: &str) -> ActionContext {
+    debug_assert!(REPLAY_INTENTS.contains(&intent), "{intent} is not a replay");
+    let mut ctx = ctx.clone();
+    ctx.intent.get_or_insert_with(|| intent.to_string());
+    ctx
 }
 
 /// Derive `(id, kind)` from an input: `id`, else `kind:key`, else generated.
