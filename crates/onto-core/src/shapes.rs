@@ -1677,6 +1677,14 @@ mod tests {
     }
 
     #[test]
+    fn a_date_datatype_holds_only_real_calendar_days() {
+        assert!(datatype_ok(PropType::Date, &json!("2024-02-29")), "a leap day");
+        for not_a_day in [json!("2023-02-29"), json!("2026-10-17T00:00:00Z"), json!(1_792_238_400_000_i64)] {
+            assert!(!datatype_ok(PropType::Date, &not_a_day), "{not_a_day}");
+        }
+    }
+
+    #[test]
     fn annotations_and_deactivation_are_not_unsupported() {
         let ps: PropertyShape = serde_json::from_value(
             json!({ "path": "title", "name": "Title", "order": 1, "deactivated": false, "qualified_min_count": 1 }),

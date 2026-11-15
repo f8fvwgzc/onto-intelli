@@ -1201,7 +1201,9 @@ impl Schema {
         Ok(())
     }
 
-    /// Link properties, `card`, `inverse_card` and `instruction` of `lt`.
+    /// Link properties, `card`, `inverse_card` and `instruction` of `lt`
+    /// (docs/design/TYPED.md section 4.5). Every rule applies to a field the
+    /// typed ontology added (D7).
     fn check_link_declarations(&self, lt: &LinkType) -> std::result::Result<(), String> {
         for (prop, def) in &lt.properties {
             check_typed_property(def).map_err(|e| format!("properties.{prop}: {e}"))?;
@@ -1215,8 +1217,13 @@ impl Schema {
         }
         let backed = lt.backing.is_some()
             || self.object_types.values().any(|t| t.backing.as_ref().is_some_and(|b| b.links.contains_key(&lt.name)));
+        // A symmetric `card` counts the links an object takes part in at
+        // either end, so a minimum holds the kinds of both lists.
+        let card_ends: Vec<&String> =
+            if lt.symmetric { lt.from.iter().chain(&lt.to).collect() } else { lt.from.iter().collect() };
+        let inverse_ends: Vec<&String> = lt.to.iter().collect();
         for (field, card, ends, end) in
-            [("card", lt.card, &lt.from, "from"), ("inverse_card", lt.inverse_card, &lt.to, "to")]
+            [("card", lt.card, card_ends, "from"), ("inverse_card", lt.inverse_card, inverse_ends, "to")]
         {
             let Some(card) = card else { continue };
             if let Some(max) = card.max {
@@ -1227,25 +1234,46 @@ impl Schema {
                     return Err(format!("{field} {card}: the minimum is above the maximum"));
                 }
             }
+            if backed {
+                return Err(format!(
+                    "{field} {card}: a link type that a backing writes declares neither card nor inverse_card \
+                     (sync adds those links on a later pass, and a maximum would fail a sync chunk)"
+                ));
+            }
             if card.min > 0 {
                 if ends.is_empty() {
                     return Err(format!("{field} {card}: a minimum above 0 needs a non-empty {end}"));
                 }
-                if backed {
+                if let Some(synced) = self.synced_end_kind(&ends) {
                     return Err(format!(
-                        "{field} {card}: a minimum above 0 is not allowed on a link type that a backing \
-                         writes (sync adds those links on a later pass)"
+                        "{field} {card}: a minimum above 0 is not allowed because {synced}, a {end} kind, is synced \
+                         from a table (backing.sync creates its objects without the link)"
                     ));
                 }
             }
         }
         if lt.cardinality == Cardinality::One
             && let Some(card) = lt.card
-            && card.max.is_some_and(|m| m > 1)
         {
-            return Err(format!("card {card}: with cardinality = \"one\" the maximum must be absent or 1"));
+            if card.max.is_some_and(|m| m > 1) {
+                return Err(format!("card {card}: with cardinality = \"one\" the maximum must be absent or 1"));
+            }
+            if card.min > 1 {
+                return Err(format!("card {card}: with cardinality = \"one\" the minimum must be at most 1"));
+            }
         }
         Ok(())
+    }
+
+    /// The first object type synced from a table (`backing.sync`) that is
+    /// one of `ends`, or a subtype or implementer of one: a link-count
+    /// minimum may not hold its objects, which sync creates without links.
+    fn synced_end_kind(&self, ends: &[&String]) -> Option<&str> {
+        self.object_types
+            .values()
+            .filter(|t| t.backing.as_ref().is_some_and(|b| b.sync))
+            .find(|t| ends.iter().any(|e| self.kind_is(&t.name, e)))
+            .map(|t| t.name.as_str())
     }
 
     /// Backed properties must be properties of the type, backed links must
@@ -1563,45 +1591,13 @@ impl Schema {
         creating: bool,
         strict: bool,
     ) -> Result<()> {
-        self.judge_entity(kind, state, props, creating, strict, false)
-    }
-
-    /// [`validate_entity`](Self::validate_entity) for a replay: a write that
-    /// moves or restores stored data (a schema migration, an action undo, an
-    /// entity merge). Every per-mutation rule of the typed ontology is
-    /// skipped: the value rules (`date`, `items`, `min`, `max`) and `closed`
-    /// (`undeclared_property`). Every older check still applies (the kind
-    /// under `strict`, the state, a value's JSON type, enum, pattern and
-    /// maximum length, and on create the required properties), so data
-    /// accepted before such a rule was declared does not block the replay
-    /// (docs/design/TYPED.md D6).
-    pub fn validate_replayed_entity(
-        &self,
-        kind: &str,
-        state: Option<&str>,
-        props: &Map<String, Value>,
-        creating: bool,
-        strict: bool,
-    ) -> Result<()> {
-        self.judge_entity(kind, state, props, creating, strict, true)
-    }
-
-    fn judge_entity(
-        &self,
-        kind: &str,
-        state: Option<&str>,
-        props: &Map<String, Value>,
-        creating: bool,
-        strict: bool,
-        replay: bool,
-    ) -> Result<()> {
         self.check_kind_and_state(kind, state, strict)?;
         for (name, value) in props {
             if value.is_null() {
                 continue;
             }
             self.check_known(kind, name, strict)?;
-            self.judge_value(kind, name, value, replay)?;
+            self.judge_value(kind, name, value, false)?;
         }
         if creating {
             self.check_required(kind, props)?;
@@ -2335,22 +2331,30 @@ mod tests {
         )
         .unwrap();
         let props = |v: Value| v.as_object().cloned().unwrap();
-        let legacy = props(json!({ "n": -5, "d": "soon", "xs": [1, null] }));
-        let e = s.validate_entity("a", None, &legacy, false, false).unwrap_err();
+        // What the engine runs on each value a replay writes (judge_upsert
+        // with replay set): judge_value, by the rules older than the typed
+        // ontology alone (D6).
+        let replayed = |v: Value| -> Result<()> {
+            props(v).iter().try_for_each(|(name, value)| s.judge_value("a", name, value, true))
+        };
+        let legacy = json!({ "n": -5, "d": "soon", "xs": [1, null] });
+        let e = s.validate_entity("a", None, &props(legacy.clone()), false, false).unwrap_err();
         assert_eq!(e.check(), Some("bad_value"), "{e}");
-        s.validate_replayed_entity("a", None, &legacy, false, false).unwrap();
+        replayed(legacy).unwrap();
         // Checks older than the typed ontology still bind a replay, with their text.
         for (bad, text) in [
             (json!({ "n": "many" }), r#"invalid: a.n must be int of at least 0, got "many""#),
             (json!({ "xs": "x" }), r#"invalid: a.xs must be list of string, got "x""#),
             (json!({ "e": "y" }), r#"invalid: a.e must be one of x, got "y""#),
         ] {
-            let e = s.validate_replayed_entity("a", None, &props(bad), false, false).unwrap_err();
+            let e = replayed(bad).unwrap_err();
             assert_eq!((e.to_string().as_str(), e.check()), (text, None));
         }
-        let e = s.validate_replayed_entity("a", Some("off"), &Map::new(), false, false).unwrap_err();
+        // The kind, the state and a created object's required properties
+        // are checked as for any write.
+        let e = s.check_kind_and_state("a", Some("off"), false).unwrap_err();
         assert!(e.to_string().contains("state 'off' is not valid"), "{e}");
-        let e = s.validate_replayed_entity("a", None, &props(json!({ "d": "soon" })), true, false).unwrap_err();
+        let e = s.check_required("a", &props(json!({ "d": "soon" }))).unwrap_err();
         assert_eq!(e.to_string(), "invalid: a.n is required");
     }
 
@@ -2482,7 +2486,96 @@ mod tests {
                   [object_types.b]\n[link_types.r]\nfrom = ['a']\nto = ['b']\n";
         let e = Schema::from_toml(&format!("{fk}inverse_card = '1..'\n")).unwrap_err();
         assert!(e.to_string().contains("a backing writes"), "{e}");
-        Schema::from_toml(&format!("{fk}inverse_card = '0..1'\n")).unwrap();
+        // Nor a maximum (TYPED.md section 4.5, amended): one extra source row
+        // would fail its whole sync chunk.
+        let e = Schema::from_toml(&format!("{fk}inverse_card = '0..1'\n")).unwrap_err();
+        assert!(e.to_string().contains("declares neither card nor inverse_card"), "{e}");
+        Schema::from_toml(fk).unwrap();
+    }
+
+    #[test]
+    fn link_types_a_backing_writes_declare_no_bound_at_all() {
+        let types = "[object_types.a]\n[object_types.b]\n";
+        let joined = |body: &str| {
+            Schema::from_toml(&format!(
+                "{types}[link_types.r]\nfrom = ['a']\nto = ['b']\n\
+                 backing = {{ source = 'wh', table = 's.ab', from = 'a_id', to = 'b_id' }}\n{body}\n"
+            ))
+        };
+        joined("").unwrap();
+        for body in ["card = '0..1'", "card = '1..'", "inverse_card = '0..3'", "inverse_card = '2'"] {
+            let e = joined(body).unwrap_err().to_string();
+            assert!(
+                e.contains("link type r:") && e.contains("a link type that a backing writes declares neither card"),
+                "{body}: {e}"
+            );
+        }
+        // A link type a foreign key of a backing names, synced or not.
+        for sync in ["false", "true"] {
+            let fk = format!(
+                "[object_types.a]\nbacking = {{ source = 'wh', table = 's.a', key = ['id'], sync = {sync}, \
+                 links = {{ r = 'b_id' }} }}\n[object_types.b]\n[link_types.r]\nfrom = ['a']\nto = ['b']\n"
+            );
+            let e = Schema::from_toml(&format!("{fk}card = '0..1'\n")).unwrap_err().to_string();
+            assert!(e.contains("declares neither card nor inverse_card"), "sync = {sync}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_minimum_never_holds_objects_that_sync_creates() {
+        let link = |types: &str, body: &str| {
+            Schema::from_toml(&format!("{types}[link_types.r]\nfrom = ['a']\nto = ['b']\n{body}\n"))
+        };
+        let synced =
+            |kind: &str| format!("backing = {{ source = 'wh', table = 's.{kind}', key = ['id'], sync = true }}\n");
+        // A synced source kind: no card minimum; a maximum, and a minimum on
+        // the other end, still compile.
+        let a_synced = format!("[object_types.a]\n{}[object_types.b]\n", synced("a"));
+        let e = link(&a_synced, "card = '1..'").unwrap_err().to_string();
+        assert!(
+            e.contains("link type r: card 1..: a minimum above 0 is not allowed because a, a from kind, is synced"),
+            "{e}"
+        );
+        link(&a_synced, "card = '0..2'\ninverse_card = '1..'").unwrap();
+        // A synced subtype of a target kind: no inverse_card minimum.
+        let sub_synced =
+            format!("[object_types.a]\n[object_types.b]\n[object_types.web_b]\nextends = 'b'\n{}", synced("w"));
+        let e = link(&sub_synced, "inverse_card = '1'").unwrap_err().to_string();
+        assert!(e.contains("inverse_card 1: a minimum above 0 is not allowed because web_b, a to kind"), "{e}");
+        link(&sub_synced, "card = '1'\ninverse_card = '0..1'").unwrap();
+        // An interface end reaches the synced kinds that implement it.
+        let by_iface = format!(
+            "[interfaces.i]\n[object_types.a]\nimplements = ['i']\n{}[object_types.b]\n\
+             [link_types.r]\nfrom = ['i']\nto = ['b']\ncard = '1..'\n",
+            synced("a")
+        );
+        assert!(Schema::from_toml(&by_iface).unwrap_err().to_string().contains("because a, a from kind"));
+        // A symmetric card counts both ends, so either list's synced kind refuses a minimum.
+        let e = link(&format!("[object_types.a]\n[object_types.b]\n{}", synced("b")), "symmetric = true\ncard = '1..'")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("because b, a from kind"), "{e}");
+        // A sync = false backing writes no objects on its own.
+        link(&a_synced.replace("sync = true", "sync = false"), "card = '1..'").unwrap();
+    }
+
+    #[test]
+    fn cardinality_one_caps_the_minimum_at_one() {
+        let link = |body: &str| {
+            Schema::from_toml(&format!(
+                "[object_types.a]\n[object_types.b]\n[link_types.r]\nfrom = ['a']\nto = ['b']\n\
+                 cardinality = 'one'\n{body}\n"
+            ))
+        };
+        for fits in ["card = '0..1'", "card = '1'", "card = '1..'", "card = '0..'"] {
+            link(fits).unwrap();
+        }
+        for body in ["card = '2..'", "card = '3..'"] {
+            let e = link(body).unwrap_err().to_string();
+            assert!(e.contains("with cardinality = \"one\" the minimum must be at most 1"), "{body}: {e}");
+        }
+        // The maximum's own rule still speaks first for a range above 1.
+        assert!(link("card = '2..3'").unwrap_err().to_string().contains("the maximum must be absent or 1"));
     }
 
     #[test]
@@ -2586,7 +2679,9 @@ mod tests {
         // Connector rows are pre-validated with the closed check too.
         let row = map(json!({ "n": 1, "colour": "red" }));
         assert_eq!(s.validate_entity("a", None, &row, true, false).unwrap_err().check(), Some("undeclared_property"));
-        s.validate_replayed_entity("a", None, &row, true, false).unwrap();
+        for (name, value) in &row {
+            s.judge_value("a", name, value, true).unwrap();
+        }
     }
 
     #[test]

@@ -87,7 +87,7 @@ any of them raises the store's writer version ([STORAGE.md](STORAGE.md#upgrades-
 | object type, link type | `instruction` | guidance for agents (when to create one or assert the relation, and when not to), at most 1,000 characters |
 | link type | `properties` | typed properties of the link itself (`since`, `role`, ...), declared like object type properties |
 | link type | `closed = true` | refuse link properties the link type does not declare |
-| link type | `card`, `inverse_card` | how many links of the type one source (`card`) or one target (`inverse_card`) may have, written `"0..1"`, `"1.."`, `"2..5"` or `"1"` (exactly one). A minimum above 0 needs `from` (or `to`) and is refused on link types a backing writes; with `cardinality = "one"` the maximum is absent or 1; a symmetric link type takes `card` only |
+| link type | `card`, `inverse_card` | how many links of the type one source (`card`) or one target (`inverse_card`) may have, written `"0..1"`, `"1.."`, `"2..5"` or `"1"` (exactly one). A minimum above 0 needs `from` (or `to`), and is refused when a kind of that end (or a subtype of one, or an implementer of an interface it names) is synced from a table (`backing.sync = true`), because sync creates those objects without the link; a link type that has a `backing`, or that a `backing.links` entry names, declares neither `card` nor `inverse_card` (sync writes those links on a later pass, and a maximum would fail a sync chunk); with `cardinality = "one"` the maximum is absent or 1 and the minimum at most 1; a symmetric link type takes `card` only, and its minimum is refused when a synced kind sits at either end |
 
 Every write is judged by these declarations, on what it changes (TYPED.md
 D3). An upsert or patch is judged once `fill_only` and `replace` are merged:
@@ -130,7 +130,9 @@ count, so deleting the one target an object needs is refused. Dry runs
 (sheet ingest, pack samples) report the same refusals. A refusal names
 another object only when the writer may read it, otherwise "another object
 you cannot read", and never shows that object's values or how many links it
-has.
+has. A `card_max` or `card_min` refusal also leaves out the count when any
+link it counts ends at an object the writer may not read ("project:p would
+be the target of too many belongs_to links").
 
 Writes that move or restore stored data (schema migrations, action undo,
 entity merge) skip these rules and still pass every older check, so data
@@ -142,7 +144,11 @@ retype, a kind rename or a property rename moves under the target
 definition. A moved value that fit where it was stored but not where it
 lands needs `set_default`, `convert` or `drop_values` (a change-level one
 applies to the retyped objects of its type); one stored before its rule
-moves on, and the plan warns with a count.
+moves on, and the plan warns with a count. Only a typed rule (`date`,
+`items`, `min`, `max`) can be newer than stored data: a value an older rule
+refuses (its JSON type, an enum value no longer listed after a config-mode
+change, a pattern) is refused by the replay as well, so it needs a migration
+like any other misfit.
 
 ## Impact and breaking changes
 
@@ -217,7 +223,11 @@ objects sharing a `unique` tuple was accepted before and grows, only the
 objects that join it are counted ("1 entities share unique (email) of
 person in their workspace (1 group; 2 more accepted before)"). An issue
 under a rule that stays is attributed to the change whose migration moves
-the data, so that change's `acknowledge` accepts it.
+the data, so that change's `acknowledge` accepts it. An issue under a rule
+that tightens goes with the change that alters that rule: the put that
+changes `closed`, `unique`, `extends` or `implements` of a type in the
+kind's chain (or the properties a closed kind declares), not an earlier put
+that only edits a description.
 
 The migration itself is replayed without the enforced rules, so the plan
 also checks what the migration does under rules that stay: objects a
@@ -246,8 +256,14 @@ tuples of its type and of the subtypes that inherit it; `delete_property`
 drops the tuples that name it, with a warning for each one (a tuple that
 another one still implies is not a loosening). A plan stored in a
 proposal names no undeclared property: its texts say how many objects
-hold properties a closed type does not declare, and each reader's view of
-the proposal names the properties that reader may read in its samples.
+hold properties a closed type does not declare (one text per kind, counting
+every holder), and each reader's view of the proposal names the properties
+that reader may read in its samples. The same holds for the stored plan's
+lock violations, for the error a failed approval stores and for its
+`schema.proposal.fail` audit event (the approver's own error names what
+they may read). A stored plan holds no samples, neither the issues' nor
+the changes' (`changes[].sample`): each reader of an open proposal gets the
+samples they may read, and a plan names only objects its planner may read.
 
 Each break must be resolved by a **migration**, given on the change or for
 the whole set (`"migrations": [...]`). Selectors you leave out (`kind`,

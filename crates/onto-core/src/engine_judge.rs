@@ -4,7 +4,9 @@
 //! on what the commit moves (D3). Both callers of `stage` (`commit_locked`
 //! and `stage_only`) run it after every mutation is staged and before the
 //! overlay becomes a batch. Replays are not judged (D6). A refusal names
-//! another object only when the acting principal may read it (D10).
+//! another object only when the acting principal may read it, and gives a
+//! link count only when the principal may read every object the counted
+//! links end at (D10).
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -59,6 +61,10 @@ fn shown<'a>(p: &Principal, e: &'a Entity, g: &Graph) -> &'a str {
 /// nothing to compare and is passed over (compile refuses one; a schema
 /// built in code may still hold it).
 fn judge_unique(schema: &Schema, st: &Stage<'_>, p: &Principal, ty: &ObjectType) -> Result<()> {
+    // Most commits stage no object of the type: they move none of its tuples.
+    if !st.ents.values().flatten().any(|e| schema.kind_is(&e.kind, &ty.name)) {
+        return Ok(());
+    }
     let scope: Vec<String> = schema.concrete_kinds(&ty.name);
     let in_scope: HashSet<&str> = scope.iter().map(String::as_str).collect();
     let staged: Vec<&Entity> = st.ents.values().flatten().filter(|e| in_scope.contains(e.kind.as_str())).collect();
@@ -220,11 +226,15 @@ impl End {
     /// in the words of this end: `"ticket:t would have 3 owns links"`. Of an
     /// object the writer may not read (`who` is `None`) it says neither the
     /// id nor the count (D10): `"another object you cannot read would have
-    /// too many owns links"`, with `too` naming the direction.
-    fn would_have(self, who: Option<&str>, n: i64, too: &str, rel: &str) -> String {
-        let (who, n) = match who {
-            Some(id) => (id, n.to_string()),
-            None => (HIDDEN, format!("too {too}")),
+    /// too many owns links"`, with `too` naming the direction. Without a
+    /// count (`n` is `None`: a counted link ends at an object the writer may
+    /// not read) it names the object alone: `"ticket:t would have too many
+    /// owns links"`.
+    fn would_have(self, who: Option<&str>, n: Option<i64>, too: &str, rel: &str) -> String {
+        let (who, n) = match (who, n) {
+            (Some(id), Some(n)) => (id, n.to_string()),
+            (Some(id), None) => (id, format!("too {too}")),
+            (None, _) => (HIDDEN, format!("too {too}")),
         };
         match self {
             End::Source => format!("{who} would have {n} {rel} links"),
@@ -290,11 +300,11 @@ fn judge_card(schema: &Schema, st: &Stage<'_>, p: &Principal, lt: &LinkType) -> 
                 && after > i64::from(max)
                 && (created || net > 0)
             {
-                let said = end.would_have(readable(p, e, st.g), after, "many", rel);
+                let said = end.would_have(readable(p, e, st.g), shown_count(st, p, end, id, rel, after), "many", rel);
                 return Err(Error::violation("card_max", format!("{said}; {field} {card} allows at most {max}")));
             }
             if after < i64::from(card.min) && (created || net < 0) && end.allows(schema, lt, &e.kind) {
-                let said = end.would_have(readable(p, e, st.g), after, "few", rel);
+                let said = end.would_have(readable(p, e, st.g), shown_count(st, p, end, id, rel, after), "few", rel);
                 return Err(Error::violation(
                     "card_min",
                     format!("{said}; {field} {card} needs at least {}", card.min),
@@ -303,6 +313,30 @@ fn judge_card(schema: &Schema, st: &Stage<'_>, p: &Principal, lt: &LinkType) -> 
         }
     }
     Ok(())
+}
+
+/// `after`, the count of `id`'s links of `rel` at `end` once the commit
+/// lands, when `p` may read every object those links end at; else `None`:
+/// the count would tell of links to objects `p` may not read (D10).
+fn shown_count(st: &Stage<'_>, p: &Principal, end: End, id: &str, rel: &str, after: i64) -> Option<i64> {
+    let g = st.g;
+    let gone: HashSet<(&str, &str)> =
+        st.link_del.iter().filter(|k| k.1 == rel).map(|k| (k.0.as_str(), k.2.as_str())).collect();
+    let out = g.out_edges(id).iter().filter(|(r, _)| r == rel).map(|(_, to)| (id, to.as_str()));
+    let inc = g.in_edges(id).iter().filter(|(r, _)| r == rel).map(|(_, from)| (from.as_str(), id));
+    let stored: Vec<(&str, &str)> = match end {
+        End::Source => out.collect(),
+        End::Target => inc.collect(),
+        End::Either => out.chain(inc).collect(),
+    };
+    let added = st
+        .link_put
+        .keys()
+        .filter(|k| k.1 == rel && g.get_link(&k.0, &k.1, &k.2).is_none() && end.of(k).any(|at| at == id))
+        .map(|k| (k.0.as_str(), k.2.as_str()));
+    let may_read = |end_id: &str| st.entity(end_id).is_some_and(|e| policy::visible(p, e, g));
+    let mut counted = stored.into_iter().filter(|link| !gone.contains(link)).chain(added);
+    counted.all(|(from, to)| may_read(from) && may_read(to)).then_some(after)
 }
 
 #[cfg(test)]

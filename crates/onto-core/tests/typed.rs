@@ -531,6 +531,37 @@ fn renames_judge_the_values_they_move_under_the_new_definition() {
     );
 }
 
+#[test]
+fn a_moved_value_that_an_older_rule_refuses_needs_a_migration_not_a_warning() {
+    // An enum value no longer listed (a config-mode change narrowed the
+    // values, and config mode checks no data) was not stored before a typed
+    // rule: the replay refuses it too, so the move needs a migration.
+    let o = legacy_world(
+        "[object_types.pool]\nproperties.status = { type = 'enum', values = ['up', 'down'] }\n",
+        vec![stored("pool", "a", json!({ "status": "retired" })), stored("pool", "b", json!({ "status": "up" }))],
+        Vec::new(),
+    );
+    let rename = |migrations: Value| {
+        set(json!({ "changes": [ { "op": "rename_object_type", "from": "pool", "to": "fleet" } ],
+            "migrations": migrations }))
+    };
+    let plan = o.schema_plan(&admin(), &rename(json!([]))).unwrap();
+    assert_eq!(
+        plan.needs_migration,
+        vec![
+            "1 pool entities move values into fleet.status that are not one of up|down: \
+             add set_default, convert or drop_values"
+        ],
+        "{plan:?}"
+    );
+    assert!(!plan.warnings.iter().any(|w| w.contains("stored before that rule")), "{:?}", plan.warnings);
+    // drop_values resolves it, as it does any value that no longer fits.
+    let dropped = rename(json!([{ "action": "drop_values", "property": "status" }]));
+    assert!(o.schema_plan(&admin(), &dropped).unwrap().applicable());
+    o.schema_apply(&ctx(), dropped).unwrap();
+    assert_eq!((prop_of(&o, "fleet:a", "status"), prop_of(&o, "fleet:b", "status")), (None, Some(json!("up"))));
+}
+
 // ── the write judge (D3, D5, D6, D10; sections 4.3 to 4.6) ───────────────
 
 /// An ontology on `toml` alone (no built-in package).
@@ -1170,6 +1201,41 @@ fn card_refusals_neither_name_nor_count_the_links_of_objects_the_writer_may_not_
         "invalid: ticket:secret would have 0 belongs_to links; card 1 needs at least 1 [check: card_min]"
     );
     assert!(o.get(&admin(), "project:p").is_ok(), "nothing was deleted");
+}
+
+#[test]
+fn card_refusals_omit_the_count_when_a_counted_link_ends_at_an_object_the_writer_may_not_read() {
+    let o = world(PROJECTS);
+    o.upsert(&ctx(), EntityInput::new("project", "p", "P")).unwrap();
+    let secret = EntityInput::new("ticket", "secret", "Secret")
+        .prop("visibility", "restricted")
+        .prop("acl", json!(["person:boss"]))
+        .link("belongs_to", "project:p");
+    o.upsert(&ctx(), secret).unwrap();
+    o.upsert(&ctx(), EntityInput::new("ticket", "t1", "T1").link("belongs_to", "project:p")).unwrap();
+    // The project may be read, so it is named; one of the links it would be
+    // the target of starts at a ticket the member may not read, so the count
+    // is left out.
+    let eve = ActionContext::new(Principal::member("eve", "default"), "default");
+    let e = o.upsert(&eve, EntityInput::new("ticket", "t2", "T2").link("belongs_to", "project:p")).unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "invalid: project:p would be the target of too many belongs_to links; inverse_card 0..2 allows at most 2 \
+         [check: card_max]"
+    );
+    // An admin may read every counted link's ends, and is told how many.
+    let e = o.upsert(&ctx(), EntityInput::new("ticket", "t2", "T2").link("belongs_to", "project:p")).unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "invalid: project:p would be the target of 3 belongs_to links; inverse_card 0..2 allows at most 2 \
+         [check: card_max]"
+    );
+    // With no counted link ending at a hidden object, the count is given.
+    let e = o.unlink(&eve, "ticket:t1", "belongs_to", "project:p").unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "invalid: ticket:t1 would have 0 belongs_to links; card 1 needs at least 1 [check: card_min]"
+    );
 }
 
 #[test]

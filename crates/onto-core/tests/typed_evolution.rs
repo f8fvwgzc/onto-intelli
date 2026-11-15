@@ -13,7 +13,8 @@ use onto_core::action_types::Risk;
 use onto_core::live_schema::SchemaPlan;
 use onto_core::proposals::{NS_PROPOSALS, ProposalInput};
 use onto_core::{
-    ActionContext, EntityInput, EntityPatch, LinkInput, Mutation, Ontology, Principal, Schema, SchemaChangeSet,
+    ActionContext, Decision, EntityInput, EntityPatch, EventFilter, LinkInput, Mutation, Ontology, Principal, Schema,
+    SchemaChangeSet,
 };
 
 fn admin() -> Principal {
@@ -1331,6 +1332,180 @@ fn a_stored_proposal_names_no_undeclared_property() {
     // The admin's own view still names it, in the samples planned for them.
     let view = o.get_proposal(&admin(), &id).unwrap();
     assert!(view.proposal.plan.issue_samples[0].reason.contains("merger_codename"), "{view:?}");
+}
+
+/// A restricted vendor holding `salary`, which only its acl (and admins)
+/// may read, and a vendor anyone may read.
+fn vendors_with_a_secret() -> Ontology {
+    let o = world(VENDORS);
+    let boss = EntityInput::new("vendor", "boss", "Boss")
+        .prop("salary", 250_000)
+        .prop("visibility", "restricted")
+        .prop("acl", json!(["person:boss"]));
+    o.upsert(&ctx(), boss).unwrap();
+    o.upsert(&ctx(), EntityInput::new("vendor", "v1", "V1").prop("name", "Acme")).unwrap();
+    o
+}
+
+/// Does `text` name the secret vendor, or the property only it holds?
+fn names_the_secret(text: &str) -> bool {
+    text.contains("salary") || text.contains("vendor:boss")
+}
+
+/// The text of the stored error of the first proposal `p` lists.
+fn listed_error(o: &Ontology, p: &Principal) -> String {
+    let listed = o.list_proposals(p, None, 10).unwrap();
+    listed[0].proposal.error.clone().unwrap_or_default()
+}
+
+#[test]
+fn stored_proposals_their_locks_and_their_failures_name_nothing_only_unreadable_objects_hold() {
+    let o = vendors_with_a_secret();
+    o.schema_lock(&ctx(), "object_types", "vendor", "procurement owns it").unwrap();
+    let close = || set(json!({ "changes": [put_type(&o, "vendor", json!({ "closed": true }), json!([]))] }));
+    let input =
+        || ProposalInput { title: "Close vendor".into(), rationale: String::new(), change_set: close(), source: None };
+    // The admin who proposes it may read the secret vendor: their own plan
+    // names it, in the lock the change breaks and in the change's sample.
+    let mine = o.schema_plan(&admin(), &close()).unwrap();
+    assert!(mine.locked_violations[0].reason.contains("salary"), "{:?}", mine.locked_violations);
+    assert!(mine.changes[0].sample.contains(&"vendor:boss".to_string()), "{:?}", mine.changes);
+    let id = o.propose_schema(&ctx(), input()).unwrap().proposal.id;
+    // A member who may not read it lists the stored proposal...
+    let eve = Principal::member("eve", "default");
+    let listed = serde_json::to_string(&o.list_proposals(&eve, None, 10).unwrap()).unwrap();
+    assert!(!names_the_secret(&listed), "{listed}");
+    assert!(
+        listed.contains(
+            "a breaking change to the locked definition: 1 vendor entities hold properties that closed vendor does \
+             not declare"
+        ),
+        "{listed}"
+    );
+    // ...and reads it with the samples planned for them.
+    let view = o.get_proposal(&eve, &id).unwrap();
+    assert!(!names_the_secret(&serde_json::to_string(&view).unwrap()), "{view:?}");
+    assert_eq!(view.proposal.plan.changes[0].sample, ["vendor:v1"]);
+    // An approval fails on the lock: the approver is told in their own
+    // words, the proposal keeps the refusal as every reader may read it.
+    let lead = ActionContext::new(Principal::admin("lead"), "default");
+    let e = o.review_proposal(&lead, &id, Decision::Approve, "", None).unwrap_err().to_string();
+    assert!(e.contains("locked definitions") && e.contains("salary"), "{e}");
+    let error = listed_error(&o, &eve);
+    assert!(error.contains("locked definitions") && !names_the_secret(&error), "{error}");
+    // Unlocked and revised, an approval fails on the missing migration alike.
+    o.schema_unlock(&ctx(), "object_types", "vendor").unwrap();
+    o.revise_proposal(&ctx(), &id, input()).unwrap();
+    let e = o.review_proposal(&lead, &id, Decision::Approve, "", None).unwrap_err().to_string();
+    assert!(e.contains("needs a migration") && e.contains("salary"), "{e}");
+    let error = listed_error(&o, &eve);
+    assert!(
+        error.contains(
+            "needs a migration: 1 vendor entities hold properties that closed vendor does not declare: add \
+             drop_values or acknowledge with check undeclared_property"
+        ) && !names_the_secret(&error),
+        "{error}"
+    );
+    // The audit events of the failures name nothing either.
+    let failures =
+        o.events(&admin(), &EventFilter { action: Some("schema.proposal.fail".into()), ..Default::default() }).unwrap();
+    assert_eq!(failures.len(), 2);
+    for f in &failures {
+        assert!(!names_the_secret(&f.payload.to_string()), "{}", f.payload);
+    }
+}
+
+#[test]
+fn a_stored_plan_counts_every_holder_of_a_kind_in_its_one_neutral_text() {
+    let o = world(VENDORS);
+    o.upsert(&ctx(), EntityInput::new("vendor", "v1", "V1").prop("color", "red")).unwrap();
+    o.upsert(&ctx(), EntityInput::new("vendor", "v2", "V2").prop("size", 3)).unwrap();
+    let close = set(json!({ "changes": [put_type(&o, "vendor", json!({ "closed": true }), json!([]))] }));
+    // The planner is told one issue per property...
+    assert_eq!(o.schema_plan(&admin(), &close).unwrap().needs_migration.len(), 2);
+    let input =
+        ProposalInput { title: "Close vendor".into(), rationale: String::new(), change_set: close, source: None };
+    let id = o.propose_schema(&ctx(), input).unwrap().proposal.id;
+    // ...the stored plan one text over both holders...
+    let stored = o.store().kv_get(NS_PROPOSALS, &id).unwrap().expect("the stored proposal");
+    let neutral = "2 vendor entities hold properties that closed vendor does not declare";
+    assert_eq!(
+        stored["plan"]["needs_migration"],
+        json!([format!("{neutral}: add drop_values or acknowledge with check undeclared_property")])
+    );
+    assert_eq!(stored["plan"]["changes"][0]["reasons"], json!([neutral]));
+    // ...and the audit event counts both breaking effects.
+    let created = o
+        .events(&admin(), &EventFilter { action: Some("schema.proposal.create".into()), ..Default::default() })
+        .unwrap();
+    assert_eq!(created[0].payload["needs_migration"], json!(2));
+    // A holder the proposer may not read counts toward the same text.
+    let o = vendors_with_a_secret();
+    o.upsert(&ctx(), EntityInput::new("vendor", "v2", "V2").prop("color", "red")).unwrap();
+    let close = set(json!({ "changes": [put_type(&o, "vendor", json!({ "closed": true }), json!([]))] }));
+    let eve = ActionContext::new(Principal::member("eve", "default"), "default");
+    let input =
+        ProposalInput { title: "Close vendor".into(), rationale: String::new(), change_set: close, source: None };
+    let id = o.propose_schema(&eve, input).unwrap().proposal.id;
+    let stored = o.store().kv_get(NS_PROPOSALS, &id).unwrap().expect("the stored proposal");
+    assert_eq!(stored["plan"]["changes"][0]["reasons"], json!([neutral]), "{stored}");
+}
+
+/// `laptop` extends `asset`; `account` keeps emails apart, and
+/// `admin_account` holds emails outside its scope.
+const ATTRIBUTED: &str = r#"
+[object_types.asset]
+properties.tag = { type = "string" }
+
+[object_types.laptop]
+extends = "asset"
+properties.ram = { type = "int" }
+
+[object_types.account]
+unique = [["email"]]
+properties.email = { type = "string" }
+
+[object_types.admin_account]
+properties.email = { type = "string" }
+"#;
+
+#[test]
+fn an_issue_goes_with_the_change_that_alters_its_rule_not_the_first_put_in_the_chain() {
+    let o = world(ATTRIBUTED);
+    o.upsert(&ctx(), EntityInput::new("laptop", "l1", "L1").prop("tag", "t1").prop("color", "grey")).unwrap();
+    let ack = |check: &str| json!([{ "action": "acknowledge", "check": check }]);
+    // A put that only describes laptop comes first; closing asset is what
+    // closes laptop, so its acknowledgement accepts laptop's color.
+    let closed = set(json!({ "changes": [
+        put_type(&o, "laptop", json!({ "description": "A portable computer." }), json!([])),
+        put_type(&o, "asset", json!({ "closed": true }), ack("undeclared_property")) ] }));
+    let p = o.schema_plan(&admin(), &closed).unwrap();
+    assert!(p.applicable(), "{p:?}");
+    assert_eq!(p.issue_samples.iter().map(|s| s.change).collect::<Vec<_>>(), [Some(1)]);
+    // A put that only describes account comes first; admin_account starting
+    // to extend account is what widens the tuple over its objects.
+    o.upsert(&ctx(), EntityInput::new("account", "a", "A").prop("email", "x@test")).unwrap();
+    o.upsert(&ctx(), EntityInput::new("admin_account", "root", "Root").prop("email", "x@test")).unwrap();
+    let widened = set(json!({ "changes": [
+        put_type(&o, "account", json!({ "description": "Someone who signs in." }), json!([])),
+        put_type(&o, "admin_account", json!({ "extends": "account" }), ack("unique_conflict")) ] }));
+    let p = o.schema_plan(&admin(), &widened).unwrap();
+    assert!(p.applicable(), "{p:?}");
+    assert_eq!(p.issue_samples.iter().map(|s| s.change).collect::<Vec<_>>(), [Some(1)]);
+}
+
+#[test]
+fn a_renamed_link_types_samples_name_the_relation_its_reason_names() {
+    let o = ownership();
+    let mut def = serde_json::to_value(&o.schema().link_types["owns"]).unwrap();
+    def["properties"] = json!({ "since": { "type": "date" } });
+    let renamed = set(json!({ "changes": [
+        { "op": "rename_link_type", "from": "owns", "to": "holds" },
+        { "op": "put_link_type", "name": "holds", "def": def } ] }));
+    let p = o.schema_plan(&admin(), &renamed).unwrap();
+    assert_eq!(p.issue_samples.len(), 1, "{:?}", p.issue_samples);
+    assert_eq!(p.issue_samples[0].reason, "1 holds links hold properties that link type holds does not accept");
+    assert_eq!(p.issue_samples[0].sample, ["person:a -holds-> project:p1"]);
 }
 
 #[test]

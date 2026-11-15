@@ -287,13 +287,17 @@ impl Ontology {
             updated_at: now,
             revision: 1,
         };
+        // The breaking effects without a migration, counted before the
+        // stored plan merges the texts that would name what only the
+        // proposer may read (one per kind, D10): a count names nothing.
+        let needs_migration = prop.plan.needs_migration.len();
         prop.plan.without_reader_facts(&prop.change_set);
         let payload = json!({
             "proposal": prop.id,
             "title": prop.title,
             "agent": prop.proposer.agent,
             "breaking": prop.plan.breaking,
-            "needs_migration": prop.plan.needs_migration.len(),
+            "needs_migration": needs_migration,
             "changes": prop.change_set.changes.iter().map(|c| format!("{} {}", c.op(), c.target())).collect::<Vec<_>>(),
         });
         // A stored proposal that declares typed fields fences older
@@ -458,7 +462,11 @@ impl Ontology {
                     approve: Some((prop.id.clone(), review.clone(), prop.revision)),
                     ..VersionOrigin::of("proposal")
                 };
-                match self.schema_commit(ctx, set, origin) {
+                // The approver is told why it failed in their own words; the
+                // proposal and its audit event keep the refusal as every
+                // reader may read it (D10).
+                let mut neutral = None;
+                match self.schema_commit_neutral(ctx, set, origin, &mut neutral) {
                     Ok(applied) => {
                         let prop = self.load_proposal(id)?;
                         Ok(ReviewOutcome { proposal: self.view(prop, p)?, applied: Some(applied) })
@@ -469,7 +477,7 @@ impl Ontology {
                         {
                             return Err(e);
                         }
-                        let reason = e.to_string();
+                        let reason = neutral.unwrap_or_else(|| e.to_string());
                         self.update_proposal(ctx, id, "schema.proposal.fail", |prop| {
                             if prop.status != ProposalStatus::Open {
                                 return Ok((None, ()));

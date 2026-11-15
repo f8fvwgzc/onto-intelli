@@ -466,6 +466,9 @@ pub struct ChangeImpact {
     /// an instruction) touches none; what it does to entailment is in the
     /// plan's consequences.
     pub links: usize,
+    /// The first entities and links (`from -rel-> to`) in scope that the
+    /// planner may read; a stored plan holds none (each reader gets their
+    /// own, see [`SchemaPlan::without_reader_facts`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sample: Vec<Id>,
 }
@@ -661,50 +664,21 @@ impl SchemaPlan {
     /// others read it (a proposal): the consequences are facts as the
     /// planner may see them, so the stored block holds none (only a note
     /// that they are computed per reader), and the risk is reassessed
-    /// without them. The issue samples go, and the texts that name what
-    /// only the planner may read ([`Self::private_texts`]) are replaced by
-    /// ones that name nothing ("1 vendor entities hold properties that
-    /// closed vendor does not declare").
+    /// without them. The issue samples and the changes' samples go, and the
+    /// texts that name what only the planner may read
+    /// ([`Self::private_texts`]) are replaced by ones that name nothing ("1
+    /// vendor entities hold properties that closed vendor does not
+    /// declare"), in the changes' reasons, `needs_migration`, the warnings,
+    /// the lock violations and the risk reasons (D10).
     pub(crate) fn without_reader_facts(&mut self, set: &SchemaChangeSet) {
-        // Issue samples name the objects the planner may read, and some
-        // texts the properties they hold: a stored plan keeps neither (its
-        // readers get their own samples, with the texts they may read).
+        // Samples name the objects the planner may read, and some texts the
+        // properties they hold: a stored plan keeps neither (its readers get
+        // their own samples, with the texts they may read).
         self.issue_samples.clear();
-        let private = std::mem::take(&mut self.private_texts);
-        if !private.is_empty() {
-            let neutral = |texts: &mut Vec<String>| {
-                let mut swapped: HashSet<usize> = HashSet::new();
-                for (i, t) in texts.iter_mut().enumerate() {
-                    if let Some((_, n)) = private.iter().find(|(p, _)| p == t) {
-                        t.clone_from(n);
-                        swapped.insert(i);
-                    }
-                }
-                // A neutral text that another entry says already goes.
-                let plain: HashSet<String> =
-                    texts.iter().enumerate().filter(|(i, _)| !swapped.contains(i)).map(|(_, t)| t.clone()).collect();
-                let mut seen: HashSet<String> = HashSet::new();
-                let mut i = 0;
-                texts.retain(|t| {
-                    let keep = !swapped.contains(&i) || (!plain.contains(t) && seen.insert(t.clone()));
-                    i += 1;
-                    keep
-                });
-            };
-            for imp in &mut self.changes {
-                neutral(&mut imp.reasons);
-            }
-            neutral(&mut self.needs_migration);
-            neutral(&mut self.warnings);
-            // The risk names breaking changes with their reasons.
-            for r in &mut self.risk_reasons {
-                for (p, n) in &private {
-                    if r.contains(p.as_str()) {
-                        *r = r.replace(p.as_str(), n);
-                    }
-                }
-            }
+        for imp in &mut self.changes {
+            imp.sample.clear();
         }
+        self.neutralize();
         if self.consequences.is_none() {
             return;
         }
@@ -716,13 +690,77 @@ impl SchemaPlan {
         (self.risk, self.risk_reasons) = assess_risk(self, set);
     }
 
+    /// Replace the texts that name what only this plan's planner may read
+    /// ([`Self::private_texts`]) with the ones a stored plan keeps. The
+    /// issues of one kind share one neutral text, which a list then holds
+    /// once.
+    fn neutralize(&mut self) {
+        let private = std::mem::take(&mut self.private_texts);
+        if private.is_empty() {
+            return;
+        }
+        let neutral = |texts: &mut Vec<String>| {
+            let mut swapped: HashSet<usize> = HashSet::new();
+            for (i, t) in texts.iter_mut().enumerate() {
+                if let Some((_, n)) = private.iter().find(|(p, _)| p == t) {
+                    t.clone_from(n);
+                    swapped.insert(i);
+                }
+            }
+            // A neutral text that another entry says already goes.
+            let plain: HashSet<String> =
+                texts.iter().enumerate().filter(|(i, _)| !swapped.contains(i)).map(|(_, t)| t.clone()).collect();
+            let mut seen: HashSet<String> = HashSet::new();
+            let mut i = 0;
+            texts.retain(|t| {
+                let keep = !swapped.contains(&i) || (!plain.contains(t) && seen.insert(t.clone()));
+                i += 1;
+                keep
+            });
+        };
+        for imp in &mut self.changes {
+            neutral(&mut imp.reasons);
+        }
+        neutral(&mut self.needs_migration);
+        neutral(&mut self.warnings);
+        // A lock violation and the risk quote the changes' reasons.
+        for v in &mut self.locked_violations {
+            v.reason = neutral_text(&v.reason, &private);
+        }
+        for r in &mut self.risk_reasons {
+            *r = neutral_text(r, &private);
+        }
+    }
+
+    /// The refusal of a plan that cannot be applied ([`Self::refusal`]) as a
+    /// record that others read keeps it (a failed proposal's error and its
+    /// audit event): naming nothing only this plan's planner may read
+    /// (D10), as a stored plan does ([`Self::without_reader_facts`]).
+    pub(crate) fn stored_refusal(&self) -> Error {
+        let mut stored = SchemaPlan {
+            valid: self.valid,
+            errors: self.errors.clone(),
+            needs_migration: self.needs_migration.clone(),
+            locked_violations: self.locked_violations.clone(),
+            private_texts: self.private_texts.clone(),
+            ..Default::default()
+        };
+        stored.neutralize();
+        stored.refusal()
+    }
+
     /// Take the reader-dependent parts of `fresh` (the same change set
     /// planned now, against the same schema version, for one reader): its
-    /// consequences, issue samples and lock violations, and the risk they
-    /// imply.
+    /// consequences, issue samples, the changes' samples and lock
+    /// violations, and the risk they imply.
     pub(crate) fn with_reader_view(&mut self, fresh: &SchemaPlan, set: &SchemaChangeSet) {
         self.consequences = fresh.consequences.clone();
         self.issue_samples = fresh.issue_samples.clone();
+        for imp in &mut self.changes {
+            if let Some(f) = fresh.changes.iter().find(|f| f.index == imp.index) {
+                imp.sample.clone_from(&f.sample);
+            }
+        }
         self.shapes = fresh.shapes.clone();
         self.lint = fresh.lint.clone();
         self.locked_violations = fresh.locked_violations.clone();
@@ -739,6 +777,26 @@ impl SchemaPlan {
             Error::Conflict(format!("breaking change needs a migration: {}", self.needs_migration.join("; ")))
         }
     }
+}
+
+/// `text` with every private text of `private` in it replaced by the
+/// neutral one a stored plan keeps ([`SchemaPlan::private_texts`]), saying a
+/// neutral text that the replacement repeats (`"n; n"`, the issues of one
+/// kind) once.
+fn neutral_text(text: &str, private: &[(String, String)]) -> String {
+    let mut out = text.to_string();
+    for (p, n) in private {
+        if out.contains(p.as_str()) {
+            out = out.replace(p.as_str(), n);
+        }
+    }
+    for (_, n) in private {
+        let twice = format!("{n}; {n}");
+        while out.contains(&twice) {
+            out = out.replace(&twice, n);
+        }
+    }
+    out
 }
 
 /// Is a change conservative over the current vocabulary? A word, because
@@ -1970,9 +2028,21 @@ fn default_misfit(new: &Schema, kind: &str, prop: &str, value: &Value) -> Option
 }
 
 /// A stored value moved by a migration: the entity it was stored on, the
-/// value, and whether the definition it was stored under refused it too
-/// (it was stored before that rule).
+/// value, and whether the definition it was stored under refused it too,
+/// by a typed rule only (it was stored before that rule:
+/// [`stored_before_rule`]).
 type MovedValue<'g> = (&'g Entity, Value, bool);
+
+/// Was `value`, held under `def`, stored before the rule of `def` that
+/// refuses it? Only a typed-ontology rule (`date`, `items`, `min`, `max`)
+/// can be newer than the data: writes before it were not judged by it, and
+/// replays still are not (D6). A value refused by an older rule (a JSON
+/// type, an enum value no longer listed after a config-mode change, a
+/// pattern) is no such value: the replay refuses it too, so it needs a
+/// migration like any other misfit.
+fn stored_before_rule(def: &PropertyDef, value: &Value) -> bool {
+    !def.accepts(value) && def.accepts_untyped(value)
+}
 
 /// Stored values that the retypes and renames among `fixes` move under a
 /// definition of the new schema that refuses them, grouped by (stored
@@ -1997,11 +2067,12 @@ fn moved_misfits<'g>(
             let Some(value) = f.set.get(prop).or_else(|| e.props.get(prop)).filter(|v| !v.is_null()) else {
                 continue;
             };
-            if new.prop_def(kind, prop).is_none_or(|d| d.accepts(value)) {
-                continue;
-            }
+            let Some(def) = new.prop_def(kind, prop).filter(|d| !d.accepts(value)) else { continue };
+            // It moves on unjudged only when typed rules alone refuse it, where
+            // it was stored and where it lands (the replay judges the rest).
             let stored_as = f.moved.get(prop).unwrap_or(prop);
-            let stored_before = base.prop_def(&e.kind, stored_as).is_some_and(|d| !d.accepts(value));
+            let stored_before = def.accepts_untyped(value)
+                && base.prop_def(&e.kind, stored_as).is_some_and(|d| stored_before_rule(d, value));
             out.entry((e.kind.clone(), kind.to_string(), prop.clone())).or_default().push((
                 e,
                 value.clone(),
@@ -2142,7 +2213,9 @@ pub(crate) fn plan(
         }
     }
 
-    // Entities and links in scope of each change.
+    // Entities and links in scope of each change. The counts cover every
+    // object; the samples name only objects the planner may read (D10).
+    let readable_id = |id: &str| g.get(id).is_some_and(can_read);
     let mut impacts: Vec<ChangeImpact> = Vec::new();
     let mut scoped_entities: HashSet<&str> = HashSet::new();
     let mut scoped_links: HashSet<LinkKey> = HashSet::new();
@@ -2169,7 +2242,7 @@ pub(crate) fn plan(
                     continue;
                 }
                 imp.entities += 1;
-                if imp.sample.len() < 10 {
+                if imp.sample.len() < 10 && can_read(e) {
                     imp.sample.push(e.id.clone());
                 }
                 scoped_entities.insert(e.id.as_str());
@@ -2190,7 +2263,7 @@ pub(crate) fn plan(
         for r in sc.rels.iter().filter(|_| touches_links) {
             for l in links_by_rel.get(r.as_str()).into_iter().flatten() {
                 imp.links += 1;
-                if imp.sample.len() < 10 {
+                if imp.sample.len() < 10 && readable_id(&l.from) && readable_id(&l.to) {
                     imp.sample.push(format!("{} -{}-> {}", l.from, l.rel, l.to));
                 }
                 scoped_links.insert(link_key(l));
@@ -3303,6 +3376,21 @@ fn rel_before_renames(set: &SchemaChangeSet, rel: &str) -> String {
     cur
 }
 
+/// The effective rule of a kind an issue is about: an issue goes with the
+/// change that alters that rule ([`Evolution::kind_change`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KindRule {
+    /// `closed`, and the properties a closed kind declares.
+    Closed,
+    /// The `unique` tuples.
+    Unique,
+    /// Where the kind sits (`extends`, `implements`) alone: the kinds a
+    /// link type's ends allow.
+    Place,
+    /// Any of those, or a property's definition.
+    Any,
+}
+
 /// The typed ontology's evolution detectors over one plan: `old` is the base
 /// schema with the set's renames ([`renamed_base`]), `new` the planned one.
 struct Evolution<'a, 'g> {
@@ -3363,9 +3451,53 @@ impl<'a, 'g> Evolution<'a, 'g> {
         self.stored_rels.get(rel).map_or(rel, String::as_str)
     }
 
-    /// The `put_object_type` of `kind`, if the set has one.
-    fn put_of(&self, kind: &str) -> Option<usize> {
-        self.set.changes.iter().position(|c| matches!(c, SchemaChange::PutObjectType { name, .. } if name == kind))
+    /// The `put_object_type` of `kind` that changes what `alters` compares
+    /// (old definition, new one) or declares the type anew, if the set has
+    /// one.
+    fn put_of(&self, kind: &str, alters: impl Fn(&ObjectType, &ObjectType) -> bool) -> Option<usize> {
+        self.set.changes.iter().position(|c| match c {
+            SchemaChange::PutObjectType { name, def, .. } if name == kind => {
+                self.old.object_types.get(name).is_none_or(|old| alters(old, def))
+            }
+            _ => false,
+        })
+    }
+
+    /// Does change `c` put a type or interface of `above` (a kind's chain
+    /// and its interfaces) in a way that alters `rule` for the kind? A type
+    /// or interface the set declares anew alters every rule; a type that
+    /// moves (a new `extends` or `implements`) alters every rule of the
+    /// kinds below it.
+    fn alters(&self, c: &SchemaChange, above: &BTreeSet<&str>, rule: KindRule) -> bool {
+        // A closed kind that declares fewer properties refuses more.
+        let fewer =
+            |a: &BTreeMap<String, PropertyDef>, b: &BTreeMap<String, PropertyDef>| a.keys().any(|k| !b.contains_key(k));
+        match c {
+            SchemaChange::PutObjectType { name, def, .. } if above.contains(name.as_str()) => {
+                let Some(old) = self.old.object_types.get(name) else { return true };
+                let moved = old.extends != def.extends || old.implements != def.implements;
+                moved
+                    || match rule {
+                        KindRule::Closed => old.closed != def.closed || fewer(&old.properties, &def.properties),
+                        KindRule::Unique => old.unique != def.unique,
+                        KindRule::Place => false,
+                        KindRule::Any => {
+                            old.closed != def.closed
+                                || old.unique != def.unique
+                                || rules_differ(&old.properties, &def.properties)
+                        }
+                    }
+            }
+            SchemaChange::PutInterface { name, def } if above.contains(name.as_str()) => {
+                let Some(old) = self.old.interfaces.get(name) else { return true };
+                match rule {
+                    KindRule::Closed => fewer(&old.properties, &def.properties),
+                    KindRule::Any => rules_differ(&old.properties, &def.properties),
+                    KindRule::Unique | KindRule::Place => false,
+                }
+            }
+            _ => false,
+        }
     }
 
     /// The first change carrying a migration that `wanted` accepts (what
@@ -3409,25 +3541,30 @@ impl<'a, 'g> Evolution<'a, 'g> {
         })
     }
 
-    /// The change that alters the rules of `kind`: a put of it, of a type
-    /// above it or of an interface it implements (in the new schema), else
-    /// the first change whose scope holds it, else the one that retypes
-    /// objects into it ([`Self::retype_change`]).
-    fn kind_change(&self, kind: &str) -> Option<usize> {
+    /// The change that alters `rule` for `kind`: the first put of it, of a
+    /// type above it or of an interface it implements (in the new schema)
+    /// that changes that rule ([`Self::alters`]), else the first put of any
+    /// of them, else the first change whose scope holds it, else the one
+    /// that retypes objects into it ([`Self::retype_change`]). A put that
+    /// only edits a description is not what an issue is about.
+    fn kind_change(&self, kind: &str, rule: KindRule) -> Option<usize> {
         let chain = self.new.type_chain(kind);
         let above: BTreeSet<&str> = chain
             .iter()
             .map(|t| t.name.as_str())
             .chain(chain.iter().flat_map(|t| t.implements.iter().map(String::as_str)))
             .collect();
-        self.set
-            .changes
+        let changes = &self.set.changes;
+        changes
             .iter()
-            .position(|c| match c {
-                SchemaChange::PutObjectType { name, .. } | SchemaChange::PutInterface { name, .. } => {
-                    above.contains(name.as_str())
-                }
-                _ => false,
+            .position(|c| self.alters(c, &above, rule))
+            .or_else(|| {
+                changes.iter().position(|c| match c {
+                    SchemaChange::PutObjectType { name, .. } | SchemaChange::PutInterface { name, .. } => {
+                        above.contains(name.as_str())
+                    }
+                    _ => false,
+                })
             })
             .or_else(|| self.scopes.iter().position(|s| s.kinds.contains(kind)))
             .or_else(|| self.retype_change(kind))
@@ -3451,13 +3588,15 @@ impl<'a, 'g> Evolution<'a, 'g> {
         ids.into_iter().take(ISSUE_SAMPLES).map(str::to_string).collect()
     }
 
-    /// The first `links` whose ends the planner may read, as `from -rel-> to`.
-    fn link_sample(&self, links: &[&crate::model::Link]) -> Vec<String> {
+    /// The first `links` whose ends the planner may read, as `from -rel-> to`
+    /// with `rel` the relation the migration leaves them in (the issue's: a
+    /// renamed link type's or a `move_links` target's, not the stored name).
+    fn link_sample(&self, links: &[&crate::model::Link], rel: &str) -> Vec<String> {
         let readable = |id: &str| self.g.get(id).is_some_and(|e| (self.can_read)(e));
         let mut out: Vec<String> = links
             .iter()
             .filter(|l| readable(&l.from) && readable(&l.to))
-            .map(|l| format!("{} -{}-> {}", l.from, l.rel, l.to))
+            .map(|l| format!("{} -{rel}-> {}", l.from, l.to))
             .collect();
         out.sort_unstable();
         out.truncate(ISSUE_SAMPLES);
@@ -3532,7 +3671,8 @@ impl<'a, 'g> Evolution<'a, 'g> {
     /// is written anew in its new kind, whose rule never accepted what it
     /// brings). A property is named only to a planner who may read an
     /// object holding it (D10); the rest of a kind's are one issue that
-    /// names none. A stored plan names none ([`TypedIssue::neutral`]).
+    /// names none. A stored plan names none: it holds one text per kind
+    /// over all of the kind's holders ([`TypedIssue::neutral`]).
     fn closed_issues(&self, view: &Projection<'_>) -> Vec<TypedIssue<'g>> {
         let narrows = |k: &str| self.old.all_props(k).iter().any(|(p, _)| self.new.prop_def(k, p).is_none());
         let tightened: BTreeSet<&str> = self
@@ -3566,9 +3706,9 @@ impl<'a, 'g> Evolution<'a, 'g> {
         // stays is the issue of the retype that moves objects into it.
         let change = |kind: &str| {
             if tightened.contains(kind) {
-                self.kind_change(kind)
+                self.kind_change(kind, KindRule::Closed)
             } else {
-                self.retype_change(kind).or_else(|| self.kind_change(kind))
+                self.retype_change(kind).or_else(|| self.kind_change(kind, KindRule::Closed))
             }
         };
         let unnamed = |n: usize, kind: &str| {
@@ -3580,6 +3720,14 @@ impl<'a, 'g> Evolution<'a, 'g> {
                 ),
             )
         };
+        // A stored plan says one text per kind, over every object holding a
+        // property the kind does not declare, named or not: every issue of
+        // the kind maps to it, so its count is the kind's.
+        let mut holders: BTreeMap<String, BTreeSet<&'g str>> = BTreeMap::new();
+        for ((kind, _), ents) in &found {
+            holders.entry(kind.clone()).or_default().extend(ents.iter().map(|&e| e.id.as_str()));
+        }
+        let stored = |kind: &str| unnamed(holders.get(kind).map_or(0, BTreeSet::len), kind);
         let mut issues = Vec::new();
         let mut hidden: BTreeMap<String, Vec<(String, Vec<&'g Entity>)>> = BTreeMap::new();
         for ((kind, prop), ents) in found {
@@ -3593,22 +3741,22 @@ impl<'a, 'g> Evolution<'a, 'g> {
                 change: change(&kind),
                 reason: format!("{n} {kind} entities hold {prop}, which closed {kind} does not declare"),
                 kept: format!("{n} {kind} entities keep undeclared {prop} (acknowledged undeclared_property)"),
-                neutral: Some(unnamed(n, &kind)),
+                neutral: Some(stored(&kind)),
                 resolvers: "add drop_values or acknowledge with check undeclared_property",
                 sample: self.entity_sample(&ents),
                 remedy: Remedy::DropValues { kind, props: vec![(prop, ents)] },
             });
         }
         for (kind, props) in hidden {
-            let holders: BTreeSet<&str> =
+            let unread: BTreeSet<&str> =
                 props.iter().flat_map(|(_, ents)| ents.iter().map(|e| e.id.as_str())).collect();
-            let (reason, kept) = unnamed(holders.len(), &kind);
+            let (reason, kept) = unnamed(unread.len(), &kind);
             issues.push(TypedIssue {
                 check: "undeclared_property",
                 change: change(&kind),
                 reason,
                 kept,
-                neutral: None,
+                neutral: Some(stored(&kind)),
                 resolvers: "add drop_values or acknowledge with check undeclared_property",
                 sample: Vec::new(),
                 remedy: Remedy::DropValues { kind, props },
@@ -3683,7 +3831,7 @@ impl<'a, 'g> Evolution<'a, 'g> {
                     kept: format!("{n} {rel} links keep properties that do not fit (acknowledged link_properties)"),
                     neutral: None,
                     resolvers: "add delete_links or acknowledge with check link_properties",
-                    sample: self.link_sample(&links),
+                    sample: self.link_sample(&links, &rel),
                     remedy: Remedy::DeleteLinks {
                         links: links.iter().map(|l| link_key(l)).collect(),
                         rel,
@@ -3926,7 +4074,7 @@ impl<'a, 'g> Evolution<'a, 'g> {
         under: &[&'g Entity],
     ) -> Option<usize> {
         let rel = b.lt.name.as_str();
-        let by_kind = || newly_allowed.iter().find_map(|k| self.kind_change(k));
+        let by_kind = || newly_allowed.iter().find_map(|k| self.kind_change(k, KindRule::Place));
         let by_migration = || self.link_migration_change(rel, b.stored_rel);
         // Newly allowed by the link type's own lists, not by a kind's place
         // in the hierarchy: the old lists would not name the kind.
@@ -3940,7 +4088,7 @@ impl<'a, 'g> Evolution<'a, 'g> {
             by_migration()
                 .or_else(|| kinds().find_map(|k| self.retype_change(k)))
                 .or_else(|| self.rel_change(rel))
-                .or_else(|| kinds().find_map(|k| self.kind_change(k)))
+                .or_else(|| kinds().find_map(|k| self.kind_change(k, KindRule::Any)))
         }
     }
 
@@ -4066,15 +4214,24 @@ impl<'a, 'g> Evolution<'a, 'g> {
                 // A tuple in effect as before is the issue of the migration
                 // that moves objects into it or writes their values; a new
                 // or wider one, of the change that declares it.
+                let tuples = |old: &ObjectType, def: &ObjectType| old.unique != def.unique;
                 let change = if covered {
-                    landing().or_else(writing).or_else(|| self.put_of(name)).or_else(|| self.kind_change(name))
+                    landing()
+                        .or_else(writing)
+                        .or_else(|| self.put_of(name, tuples))
+                        .or_else(|| self.kind_change(name, KindRule::Unique))
                 } else {
                     let gained: Vec<&String> = scope.iter().filter(|k| !olds.iter().any(|o| o.contains(*k))).collect();
-                    self.put_of(name)
-                        .or_else(|| gained.iter().find_map(|k| self.kind_change(k)))
-                        .or_else(|| landed.iter().filter(|k| scope.contains(**k)).find_map(|k| self.kind_change(k)))
+                    self.put_of(name, tuples)
+                        .or_else(|| gained.iter().find_map(|k| self.kind_change(k, KindRule::Unique)))
+                        .or_else(|| {
+                            landed
+                                .iter()
+                                .filter(|k| scope.contains(**k))
+                                .find_map(|k| self.kind_change(k, KindRule::Unique))
+                        })
                         .or_else(writing)
-                        .or_else(|| self.kind_change(name))
+                        .or_else(|| self.kind_change(name, KindRule::Unique))
                 };
                 let groups = if count == 1 { "1 group".to_string() } else { format!("{count} groups") };
                 let accepted = if prior > 0 { format!("; {prior} more accepted before") } else { String::new() };
@@ -4178,13 +4335,16 @@ impl<'a, 'g> Evolution<'a, 'g> {
                         }
                     }
                     None if dropped => {
-                        out.push((self.put_of(name).or_else(|| self.kind_change(name)), format!("drops {text}")))
+                        let at = self
+                            .put_of(name, |old, def| old.unique != def.unique)
+                            .or_else(|| self.kind_change(name, KindRule::Unique));
+                        out.push((at, format!("drops {text}")))
                     }
                     None => {}
                 }
             }
             if self.old.is_closed(name) && !self.new.is_closed(name) {
-                out.push((self.kind_change(name), format!("opens closed type {name}")));
+                out.push((self.kind_change(name, KindRule::Closed), format!("opens closed type {name}")));
             }
             for (p, def) in &ty.properties {
                 let Some(before) = old.properties.get(p) else { continue };
@@ -4195,7 +4355,7 @@ impl<'a, 'g> Evolution<'a, 'g> {
                     .position(|c| {
                         matches!(c, SchemaChange::PutProperty { object_type, name: n, .. } if object_type == name && n == p)
                     })
-                    .or_else(|| self.kind_change(name));
+                    .or_else(|| self.kind_change(name, KindRule::Any));
                 for reason in property_loosening(before, def, &format!("{name}.{p}")) {
                     out.push((at, reason));
                 }
@@ -5398,6 +5558,21 @@ impl Ontology {
         set: SchemaChangeSet,
         origin: VersionOrigin,
     ) -> Result<SchemaApplied> {
+        self.schema_commit_neutral(ctx, set, origin, &mut None)
+    }
+
+    /// [`Self::schema_commit`], leaving in `neutral`, when the plan cannot be
+    /// applied, its refusal as a record that others read keeps it: naming
+    /// nothing only the committer may read ([`SchemaPlan::stored_refusal`],
+    /// D10). A failed proposal stores that text; the error returned is the
+    /// committer's own.
+    pub(crate) fn schema_commit_neutral(
+        &self,
+        ctx: &ActionContext,
+        set: SchemaChangeSet,
+        origin: VersionOrigin,
+        neutral: &mut Option<String>,
+    ) -> Result<SchemaApplied> {
         let mctx = migration_ctx(ctx);
         // A proposal's override is the proposer's request: it is honoured
         // only when both the proposer and the approver are admins, so an
@@ -5411,6 +5586,7 @@ impl Ontology {
         // and keep them only if the schema did not move in between.
         let early = self.consequences_now(&ctx.principal, &set);
         let (res, (info, plan)) = self.transact(&mctx, |o, g| {
+            *neutral = None;
             let active = o.active_schema();
             let can = |e: &Entity| policy::visible(&ctx.principal, e, g);
             let mut planned = plan(&active.schema, active.version, g, &set, o.options().strict, &can);
@@ -5427,6 +5603,7 @@ impl Ontology {
             let held = locks::read_locks(&**o.store())?;
             assess(&mut planned.plan, &active.schema, &set, &held, may_override);
             if !planned.plan.applicable() {
+                *neutral = Some(planned.plan.stored_refusal().to_string());
                 return Err(planned.plan.refusal());
             }
             if planned.plan.diff.is_empty() && planned.mutations.is_empty() {
