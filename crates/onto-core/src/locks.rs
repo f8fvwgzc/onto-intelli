@@ -338,7 +338,7 @@ pub fn violations(
                         Some(x) if x.reasons.is_empty() => {
                             format!("a breaking change to the locked definition ({})", t.reason)
                         }
-                        Some(x) => format!("a breaking change to the locked definition: {}", x.reasons.join("; ")),
+                        Some(x) => breaking_reason(&x.reasons.join("; ")),
                         None => continue,
                     },
                     _ => t.reason.clone(),
@@ -378,6 +378,13 @@ pub fn violations(
         }
     }
     out
+}
+
+/// What a violation says of a breaking change to a locked definition, with
+/// the change's reasons (joined with `"; "`). A violation of a lock the set
+/// renames adds where the definition is by then.
+pub(crate) fn breaking_reason(reasons: &str) -> String {
+    format!("a breaking change to the locked definition: {reasons}")
 }
 
 /// The refusal text for violations that are not overridden.

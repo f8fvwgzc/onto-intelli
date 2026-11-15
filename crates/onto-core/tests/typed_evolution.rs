@@ -1451,6 +1451,173 @@ fn a_stored_plan_counts_every_holder_of_a_kind_in_its_one_neutral_text() {
     assert_eq!(stored["plan"]["changes"][0]["reasons"], json!([neutral]), "{stored}");
 }
 
+/// A proposal of `set` titled `title`.
+fn proposal(title: &str, set: SchemaChangeSet) -> ProposalInput {
+    ProposalInput { title: title.into(), rationale: String::new(), change_set: set, source: None }
+}
+
+/// The payloads of the events of `action` that `p` reads.
+fn payloads(o: &Ontology, p: &Principal, action: &str) -> Vec<Value> {
+    let filter = EventFilter { action: Some(action.into()), ..Default::default() };
+    o.events(p, &filter).unwrap().into_iter().map(|e| e.payload).collect()
+}
+
+#[test]
+fn an_overridden_locks_audit_event_names_nothing_only_unreadable_objects_hold() {
+    let neutral = "a breaking change to the locked definition: 1 vendor entities hold properties that closed vendor \
+                   does not declare";
+    let eve = Principal::member("eve", "default");
+    let close = |o: &Ontology| {
+        let ack = json!([{ "action": "acknowledge", "check": "undeclared_property" }]);
+        set(json!({ "changes": [put_type(o, "vendor", json!({ "closed": true }), ack)], "override_locks": true }))
+    };
+    // An admin applies it over the lock: their own result names the secret...
+    let o = vendors_with_a_secret();
+    o.schema_lock(&ctx(), "object_types", "vendor", "procurement owns it").unwrap();
+    let applied = o.schema_apply(&ctx(), close(&o)).unwrap();
+    assert!(applied.plan.locked_violations[0].reason.contains("salary"), "{:?}", applied.plan.locked_violations);
+    // ...the schema.change event every member reads records the override,
+    // naming nothing only the secret vendor holds.
+    let changes = payloads(&o, &eve, "schema.change");
+    let overrides = changes.iter().find(|p| p.get("override_locks").is_some()).expect("the override is recorded");
+    assert_eq!(overrides["override_locks"]["violations"][0]["reason"], json!(neutral), "{overrides}");
+    assert!(!names_the_secret(&overrides.to_string()), "{overrides}");
+    // An approved proposal that overrides the lock (both admins) records it alike.
+    let o = vendors_with_a_secret();
+    o.schema_lock(&ctx(), "object_types", "vendor", "procurement owns it").unwrap();
+    let id = o.propose_schema(&ctx(), proposal("Close vendor", close(&o))).unwrap().proposal.id;
+    let lead = ActionContext::new(Principal::admin("lead"), "default");
+    o.review_proposal(&lead, &id, Decision::Approve, "", None).unwrap();
+    let changes = payloads(&o, &eve, "schema.change");
+    let approved = changes.iter().find(|p| p["proposal"] == json!(id)).expect("the approved change");
+    assert_eq!(approved["override_locks"]["violations"][0]["reason"], json!(neutral), "{approved}");
+    assert!(!names_the_secret(&approved.to_string()), "{approved}");
+}
+
+#[test]
+fn a_stored_lock_reason_counts_the_holders_of_a_kind_once() {
+    let o = vendors_with_a_secret();
+    for i in 2..=11 {
+        o.upsert(&ctx(), EntityInput::new("vendor", format!("c{i}"), "C").prop("color", "red")).unwrap();
+    }
+    o.schema_lock(&ctx(), "object_types", "vendor", "procurement owns it").unwrap();
+    let close = set(json!({ "changes": [put_type(&o, "vendor", json!({ "closed": true }), json!([]))] }));
+    let eve = ActionContext::new(Principal::member("eve", "default"), "default");
+    // Eve is told of the 10 color holders she may read and of 1 she may not.
+    let mine = o.schema_plan(&eve.principal, &close).unwrap();
+    assert_eq!(
+        mine.changes[0].reasons,
+        [
+            "10 vendor entities hold color, which closed vendor does not declare",
+            "1 vendor entities hold properties that closed vendor does not declare"
+        ]
+    );
+    let id = o.propose_schema(&eve, proposal("Close vendor", close)).unwrap().proposal.id;
+    // The stored plan says the kind's 11 holders once, in the lock too: "1
+    // vendor ..." ends "11 vendor ...", and no count is spliced.
+    let stored = o.store().kv_get(NS_PROPOSALS, &id).unwrap().expect("the stored proposal");
+    let neutral = "11 vendor entities hold properties that closed vendor does not declare";
+    assert_eq!(stored["plan"]["changes"][0]["reasons"], json!([neutral]), "{stored}");
+    assert_eq!(
+        stored["plan"]["locked_violations"][0]["reason"],
+        json!(format!("a breaking change to the locked definition: {neutral}")),
+        "{stored}"
+    );
+    assert_eq!(
+        stored["plan"]["needs_migration"],
+        json!([format!("{neutral}: add drop_values or acknowledge with check undeclared_property")])
+    );
+    let risks = stored["plan"]["risk_reasons"].to_string();
+    assert!(risks.contains(&format!("breaking: put_object_type vendor ({neutral})")), "{risks}");
+}
+
+#[test]
+fn a_stored_plan_counts_only_the_holders_its_migrations_leave_in_each_list() {
+    let o = vendors_with_a_secret();
+    o.upsert(&ctx(), EntityInput::new("vendor", "v2", "V2").prop("color", "red")).unwrap();
+    let close =
+        |migrations: Value| set(json!({ "changes": [put_type(&o, "vendor", json!({ "closed": true }), migrations)] }));
+    let eve = ActionContext::new(Principal::member("eve", "default"), "default");
+    let resolvers = "add drop_values or acknowledge with check undeclared_property";
+    let unread = format!("1 vendor entities hold properties that closed vendor does not declare: {resolvers}");
+    // drop_values resolves v2's color: what needs a migration is the one
+    // holder eve may not read, in her plan and in the stored one.
+    let drop_color = json!([{ "action": "drop_values", "property": "color" }]);
+    assert_eq!(
+        o.schema_plan(&eve.principal, &close(drop_color.clone())).unwrap().needs_migration,
+        std::slice::from_ref(&unread)
+    );
+    let id = o.propose_schema(&eve, proposal("Close vendor", close(drop_color.clone()))).unwrap().proposal.id;
+    let stored = o.store().kv_get(NS_PROPOSALS, &id).unwrap().expect("the stored proposal");
+    assert_eq!(stored["plan"]["needs_migration"], json!([unread]), "{stored}");
+    // The change's reason still counts every holder it breaks.
+    let all = "2 vendor entities hold properties that closed vendor does not declare";
+    assert_eq!(stored["plan"]["changes"][0]["reasons"], json!([all]), "{stored}");
+    // Acknowledged, the warning counts what the acknowledgement keeps.
+    let kept = with(drop_color, json!([{ "action": "acknowledge", "check": "undeclared_property" }]));
+    let id = o.propose_schema(&eve, proposal("Close vendor, keep the rest", close(kept))).unwrap().proposal.id;
+    let stored = o.store().kv_get(NS_PROPOSALS, &id).unwrap().expect("the stored proposal");
+    let warnings = stored["plan"]["warnings"].to_string();
+    assert!(
+        warnings.contains(
+            "1 vendor entities keep properties that closed vendor does not declare (acknowledged undeclared_property)"
+        ) && !warnings.contains("2 vendor entities keep"),
+        "{warnings}"
+    );
+}
+
+const SECRET_GADGETS: &str = r#"
+[object_types.gadget]
+properties.color = { type = "string" }
+properties.serial = { type = "string" }
+
+[object_types.device]
+properties.serial = { type = "string", required = true }
+properties.color = { type = "string" }
+"#;
+
+#[test]
+fn a_failed_approval_stores_no_object_its_plan_errors_name() {
+    let o = world(SECRET_GADGETS);
+    let secret = EntityInput::new("gadget", "g1", "G1")
+        .prop("serial", "s1")
+        .prop("visibility", "restricted")
+        .prop("acl", json!(["person:boss"]));
+    o.upsert(&ctx(), secret).unwrap();
+    let retype = || {
+        let migrations = json!([{ "action": "retype", "to": "device" }]);
+        set(json!({ "changes": [ { "op": "delete_object_type", "name": "gadget", "migrations": migrations } ] }))
+    };
+    let eve = ActionContext::new(Principal::member("eve", "default"), "default");
+    let id = o.propose_schema(&eve, proposal("Gadgets are devices", retype())).unwrap().proposal.id;
+    let lead = ActionContext::new(Principal::admin("lead"), "default");
+    // The new id is taken by then: the approver is told which ids...
+    o.upsert(&ctx(), EntityInput::new("device", "g1", "G1").prop("serial", "s2")).unwrap();
+    let e = o.review_proposal(&lead, &id, Decision::Approve, "", None).unwrap_err().to_string();
+    assert!(e.contains("cannot retype gadget:g1: device:g1 already exists"), "{e}");
+    // ...the proposal and its audit event keep only what failed.
+    let error = listed_error(&o, &eve.principal);
+    assert_eq!(error, "invalid: schema change rejected: cannot retype an object: its new id already exists");
+    // Freed, revised, and then the secret object loses what the move needs:
+    // the migration's dry run refuses, and its text stays with the approver.
+    o.delete(&ctx(), "device:g1").unwrap();
+    o.revise_proposal(&eve, &id, proposal("Gadgets are devices", retype())).unwrap();
+    o.patch(&ctx(), EntityPatch { id: "gadget:g1".into(), unset: vec!["serial".into()], ..Default::default() })
+        .unwrap();
+    let e = o.review_proposal(&lead, &id, Decision::Approve, "", None).unwrap_err().to_string();
+    assert!(e.contains("migration does not validate: "), "{e}");
+    let error = listed_error(&o, &eve.principal);
+    assert_eq!(
+        error,
+        "invalid: schema change rejected: migration does not validate (its error names stored data, which this \
+         record leaves out)"
+    );
+    for payload in payloads(&o, &admin(), "schema.proposal.fail") {
+        let text = payload.to_string();
+        assert!(!text.contains("gadget:g1") && !text.contains("device:g1"), "{text}");
+    }
+}
+
 /// `laptop` extends `asset`; `account` keeps emails apart, and
 /// `admin_account` holds emails outside its scope.
 const ATTRIBUTED: &str = r#"
@@ -1492,6 +1659,28 @@ fn an_issue_goes_with_the_change_that_alters_its_rule_not_the_first_put_in_the_c
     let p = o.schema_plan(&admin(), &widened).unwrap();
     assert!(p.applicable(), "{p:?}");
     assert_eq!(p.issue_samples.iter().map(|s| s.change).collect::<Vec<_>>(), [Some(1)]);
+}
+
+#[test]
+fn a_property_deleted_from_a_closed_parent_keeps_its_issue_after_an_earlier_description_put() {
+    let o = world(ATTRIBUTED);
+    o.upsert(&ctx(), EntityInput::new("laptop", "l1", "L1").prop("tag", "t1")).unwrap();
+    let close = put_type(&o, "asset", json!({ "closed": true }), json!([]));
+    o.schema_apply(&ctx(), set(json!({ "changes": [close] }))).unwrap();
+    // Deleting tag from closed asset leaves laptop's tag undeclared: the
+    // delete is what narrows laptop, not the put that describes it, so its
+    // acknowledgement accepts the issue. (The values of a removed property
+    // are kept by a bare acknowledge, given for the whole set here: that
+    // older issue goes with the first change whose scope holds the kind.)
+    let keep = json!([{ "action": "acknowledge", "check": "undeclared_property" }]);
+    let delete = json!({ "op": "delete_property", "object_type": "asset", "name": "tag", "migrations": keep });
+    let described = put_type(&o, "laptop", json!({ "description": "A portable computer." }), json!([]));
+    let both = set(json!({ "changes": [described, delete], "migrations": [{ "action": "acknowledge" }] }));
+    let p = o.schema_plan(&admin(), &both).unwrap();
+    assert!(p.applicable(), "{p:?}");
+    let undeclared: Vec<Option<usize>> =
+        p.issue_samples.iter().filter(|s| s.check == "undeclared_property").map(|s| s.change).collect();
+    assert_eq!(undeclared, [Some(1)], "{:?}", p.issue_samples);
 }
 
 #[test]

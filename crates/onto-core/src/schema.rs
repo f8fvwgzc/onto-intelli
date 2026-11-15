@@ -1217,14 +1217,20 @@ impl Schema {
         }
         let backed = lt.backing.is_some()
             || self.object_types.values().any(|t| t.backing.as_ref().is_some_and(|b| b.links.contains_key(&lt.name)));
-        // A symmetric `card` counts the links an object takes part in at
-        // either end, so a minimum holds the kinds of both lists.
-        let card_ends: Vec<&String> =
-            if lt.symmetric { lt.from.iter().chain(&lt.to).collect() } else { lt.from.iter().collect() };
-        let inverse_ends: Vec<&String> = lt.to.iter().collect();
-        for (field, card, ends, end) in
-            [("card", lt.card, card_ends, "from"), ("inverse_card", lt.inverse_card, inverse_ends, "to")]
-        {
+        // A minimum needs the list it counts at to be non-empty: `from` for
+        // `card`, `to` for `inverse_card`. A symmetric `card` counts the
+        // links an object takes part in at either end, so its minimum holds
+        // the kinds of both lists, and a synced kind in either refuses it.
+        let (card_ends, card_end): (Vec<&String>, &str) = if lt.symmetric {
+            (lt.from.iter().chain(&lt.to).collect(), "an end kind")
+        } else {
+            (lt.from.iter().collect(), "a from kind")
+        };
+        let bounds = [
+            ("card", lt.card, &lt.from, "from", card_ends, card_end),
+            ("inverse_card", lt.inverse_card, &lt.to, "to", lt.to.iter().collect(), "a to kind"),
+        ];
+        for (field, card, list, list_name, ends, end) in bounds {
             let Some(card) = card else { continue };
             if let Some(max) = card.max {
                 if max < 1 {
@@ -1241,12 +1247,12 @@ impl Schema {
                 ));
             }
             if card.min > 0 {
-                if ends.is_empty() {
-                    return Err(format!("{field} {card}: a minimum above 0 needs a non-empty {end}"));
+                if list.is_empty() {
+                    return Err(format!("{field} {card}: a minimum above 0 needs a non-empty {list_name}"));
                 }
                 if let Some(synced) = self.synced_end_kind(&ends) {
                     return Err(format!(
-                        "{field} {card}: a minimum above 0 is not allowed because {synced}, a {end} kind, is synced \
+                        "{field} {card}: a minimum above 0 is not allowed because {synced}, {end}, is synced \
                          from a table (backing.sync creates its objects without the link)"
                     ));
                 }
@@ -2478,6 +2484,14 @@ mod tests {
         let e = Schema::from_toml(&format!("{types}[link_types.r]\nfrom = ['a']\ninverse_card = '1'\n")).unwrap_err();
         assert!(e.to_string().contains("needs a non-empty to"), "{e}");
         Schema::from_toml(&format!("{types}[link_types.r]\ncard = '0..2'\n")).unwrap();
+        // A symmetric card counts both ends, but its minimum still needs a
+        // non-empty from (section 4.5): a to list alone does not carry it.
+        let symmetric =
+            |ends: &str| Schema::from_toml(&format!("{types}[link_types.r]\nsymmetric = true\n{ends}card = '1..'\n"));
+        let e = symmetric("to = ['b']\n").unwrap_err();
+        assert!(e.to_string().contains("card 1..: a minimum above 0 needs a non-empty from"), "{e}");
+        symmetric("from = ['a']\n").unwrap();
+        symmetric("from = ['a']\nto = ['b']\n").unwrap();
         // No minimum on links a backing writes: a join table, or a foreign key.
         let e =
             link("card = '1..'\nbacking = { source = 'wh', table = 's.ab', from = 'a_id', to = 'b_id' }").unwrap_err();
@@ -2554,7 +2568,7 @@ mod tests {
         let e = link(&format!("[object_types.a]\n[object_types.b]\n{}", synced("b")), "symmetric = true\ncard = '1..'")
             .unwrap_err()
             .to_string();
-        assert!(e.contains("because b, a from kind"), "{e}");
+        assert!(e.contains("because b, an end kind, is synced"), "{e}");
         // A sync = false backing writes no objects on its own.
         link(&a_synced.replace("sync = true", "sync = false"), "card = '1..'").unwrap();
     }

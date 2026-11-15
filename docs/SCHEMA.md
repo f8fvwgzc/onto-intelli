@@ -87,7 +87,7 @@ any of them raises the store's writer version ([STORAGE.md](STORAGE.md#upgrades-
 | object type, link type | `instruction` | guidance for agents (when to create one or assert the relation, and when not to), at most 1,000 characters |
 | link type | `properties` | typed properties of the link itself (`since`, `role`, ...), declared like object type properties |
 | link type | `closed = true` | refuse link properties the link type does not declare |
-| link type | `card`, `inverse_card` | how many links of the type one source (`card`) or one target (`inverse_card`) may have, written `"0..1"`, `"1.."`, `"2..5"` or `"1"` (exactly one). A minimum above 0 needs `from` (or `to`), and is refused when a kind of that end (or a subtype of one, or an implementer of an interface it names) is synced from a table (`backing.sync = true`), because sync creates those objects without the link; a link type that has a `backing`, or that a `backing.links` entry names, declares neither `card` nor `inverse_card` (sync writes those links on a later pass, and a maximum would fail a sync chunk); with `cardinality = "one"` the maximum is absent or 1 and the minimum at most 1; a symmetric link type takes `card` only, and its minimum is refused when a synced kind sits at either end |
+| link type | `card`, `inverse_card` | how many links of the type one source (`card`) or one target (`inverse_card`) may have, written `"0..1"`, `"1.."`, `"2..5"` or `"1"` (exactly one). A minimum above 0 needs `from` (or `to`), and is refused when a kind of that end (or a subtype of one, or an implementer of an interface it names) is synced from a table (`backing.sync = true`), because sync creates those objects without the link; a link type that has a `backing`, or that a `backing.links` entry names, declares neither `card` nor `inverse_card` (sync writes those links on a later pass, and a maximum would fail a sync chunk); with `cardinality = "one"` the maximum is absent or 1 and the minimum at most 1; a symmetric link type takes `card` only: its minimum still needs a non-empty `from`, and is refused when a synced kind sits at either end |
 
 Every write is judged by these declarations, on what it changes (TYPED.md
 D3). An upsert or patch is judged once `fill_only` and `replace` are merged:
@@ -256,12 +256,17 @@ tuples of its type and of the subtypes that inherit it; `delete_property`
 drops the tuples that name it, with a warning for each one (a tuple that
 another one still implies is not a loosening). A plan stored in a
 proposal names no undeclared property: its texts say how many objects
-hold properties a closed type does not declare (one text per kind, counting
-every holder), and each reader's view of the proposal names the properties
-that reader may read in its samples. The same holds for the stored plan's
-lock violations, for the error a failed approval stores and for its
-`schema.proposal.fail` audit event (the approver's own error names what
-they may read). A stored plan holds no samples, neither the issues' nor
+hold properties a closed type does not declare (one text per kind and
+list: a change's reasons count every holder, `needs_migration` the holders
+of the issues no migration resolves, the warnings those an `acknowledge`
+keeps), and each reader's view of the proposal names the properties that
+reader may read in its samples. The same holds for the stored plan's lock
+violations and risk reasons, for the error a failed approval stores and for
+its `schema.proposal.fail` audit event (the approver's own error names what
+they may read; a stored error says only that the migration's dry run
+failed, or that a retype's new id exists, without the ids and values the
+approver's error quotes), and for the overridden lock violations a
+`schema.change` audit event records. A stored plan holds no samples, neither the issues' nor
 the changes' (`changes[].sample`): each reader of an open proposal gets the
 samples they may read, and a plan names only objects its planner may read.
 

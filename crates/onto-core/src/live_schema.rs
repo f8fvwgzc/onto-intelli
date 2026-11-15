@@ -691,10 +691,15 @@ impl SchemaPlan {
     }
 
     /// Replace the texts that name what only this plan's planner may read
-    /// ([`Self::private_texts`]) with the ones a stored plan keeps. The
-    /// issues of one kind share one neutral text, which a list then holds
-    /// once.
+    /// with the ones a stored plan keeps: the errors that quote stored data
+    /// ([`stored_error`]), and [`Self::private_texts`]. The issues of one
+    /// kind share one neutral text, which a list then holds once. A lock
+    /// violation and the risk quote a change's reasons whole, so they quote
+    /// its neutral reasons.
     fn neutralize(&mut self) {
+        for e in &mut self.errors {
+            *e = stored_error(e);
+        }
         let private = std::mem::take(&mut self.private_texts);
         if private.is_empty() {
             return;
@@ -718,18 +723,59 @@ impl SchemaPlan {
                 keep
             });
         };
+        // Each change's reasons as a lock violation and the risk quote them
+        // (the whole list), before and after.
+        let mut quoted: Vec<(String, String, String)> = Vec::new();
         for imp in &mut self.changes {
+            let before = imp.reasons.join("; ");
             neutral(&mut imp.reasons);
+            let after = imp.reasons.join("; ");
+            if before != after {
+                quoted.push((format!("{} {}", imp.op, imp.target), before, after));
+            }
         }
         neutral(&mut self.needs_migration);
         neutral(&mut self.warnings);
-        // A lock violation and the risk quote the changes' reasons.
         for v in &mut self.locked_violations {
-            v.reason = neutral_text(&v.reason, &private);
+            let swap = quoted.iter().filter(|(change, _, _)| *change == v.change).find_map(|(_, before, after)| {
+                let rest = v.reason.strip_prefix(&locks::breaking_reason(before))?;
+                // What may follow the quote: where a rename moves the lock.
+                (rest.is_empty() || rest.starts_with(" (")).then(|| format!("{}{rest}", locks::breaking_reason(after)))
+            });
+            if let Some(reason) = swap {
+                v.reason = reason;
+            }
         }
         for r in &mut self.risk_reasons {
-            *r = neutral_text(r, &private);
+            let swap = quoted.iter().find_map(|(change, before, after)| {
+                if *r == breaking_risk(change, before) {
+                    Some(breaking_risk(change, after))
+                } else {
+                    (*r == loosening_risk(change, before)).then(|| loosening_risk(change, after))
+                }
+            });
+            if let Some(reason) = swap {
+                *r = reason;
+            }
         }
+    }
+
+    /// The parts of this plan a refusal and the audit event of a commit
+    /// say, as a record that others read keeps them: naming nothing only
+    /// this plan's planner may read (D10), as a stored plan does
+    /// ([`Self::without_reader_facts`]).
+    fn stored_copy(&self) -> SchemaPlan {
+        let mut stored = SchemaPlan {
+            valid: self.valid,
+            errors: self.errors.clone(),
+            needs_migration: self.needs_migration.clone(),
+            changes: self.changes.clone(),
+            locked_violations: self.locked_violations.clone(),
+            private_texts: self.private_texts.clone(),
+            ..Default::default()
+        };
+        stored.neutralize();
+        stored
     }
 
     /// The refusal of a plan that cannot be applied ([`Self::refusal`]) as a
@@ -737,16 +783,14 @@ impl SchemaPlan {
     /// audit event): naming nothing only this plan's planner may read
     /// (D10), as a stored plan does ([`Self::without_reader_facts`]).
     pub(crate) fn stored_refusal(&self) -> Error {
-        let mut stored = SchemaPlan {
-            valid: self.valid,
-            errors: self.errors.clone(),
-            needs_migration: self.needs_migration.clone(),
-            locked_violations: self.locked_violations.clone(),
-            private_texts: self.private_texts.clone(),
-            ..Default::default()
-        };
-        stored.neutralize();
-        stored.refusal()
+        self.stored_copy().refusal()
+    }
+
+    /// The lock violations an admin overrides, as the `schema.change`
+    /// audit event records them for every reader: their reasons name
+    /// nothing only this plan's planner may read (D10).
+    pub(crate) fn stored_overrides(&self) -> Vec<LockViolation> {
+        self.stored_copy().locked_violations.into_iter().filter(|v| v.overridden).collect()
     }
 
     /// Take the reader-dependent parts of `fresh` (the same change set
@@ -779,24 +823,39 @@ impl SchemaPlan {
     }
 }
 
-/// `text` with every private text of `private` in it replaced by the
-/// neutral one a stored plan keeps ([`SchemaPlan::private_texts`]), saying a
-/// neutral text that the replacement repeats (`"n; n"`, the issues of one
-/// kind) once.
-fn neutral_text(text: &str, private: &[(String, String)]) -> String {
-    let mut out = text.to_string();
-    for (p, n) in private {
-        if out.contains(p.as_str()) {
-            out = out.replace(p.as_str(), n);
-        }
+/// The start of the plan error of a migration that does not stage cleanly
+/// ([`Ontology::check_migration`]). The refusal it quotes names stored
+/// objects and values.
+const MIGRATION_INVALID: &str = "migration does not validate";
+
+/// The start of the plan error of a retype onto an id that exists. It names
+/// both ids.
+const RETYPE_TAKEN: &str = "cannot retype ";
+
+/// A plan error as a record that others read keeps it (D10): an error that
+/// quotes stored data (the staged migration's refusal, a retype onto an
+/// existing id) says only what failed; every other error names vocabulary
+/// and stays as it is.
+fn stored_error(e: &str) -> String {
+    if e.starts_with(MIGRATION_INVALID) {
+        format!("{MIGRATION_INVALID} (its error names stored data, which this record leaves out)")
+    } else if e.starts_with(RETYPE_TAKEN) {
+        format!("{RETYPE_TAKEN}an object: its new id already exists")
+    } else {
+        e.to_string()
     }
-    for (_, n) in private {
-        let twice = format!("{n}; {n}");
-        while out.contains(&twice) {
-            out = out.replace(&twice, n);
-        }
-    }
-    out
+}
+
+/// How the risk names a breaking change (`op target`) with its reasons
+/// (joined with `"; "`).
+fn breaking_risk(change: &str, reasons: &str) -> String {
+    format!("breaking: {change} ({reasons})")
+}
+
+/// How the risk names a change that loosens enforced declarations, with
+/// its reasons (joined with `"; "`).
+fn loosening_risk(change: &str, reasons: &str) -> String {
+    format!("loosens enforced declarations: {change} ({reasons})")
 }
 
 /// Is a change conservative over the current vocabulary? A word, because
@@ -2784,7 +2843,7 @@ pub(crate) fn plan(
             let key = id.split_once(':').map(|(_, k)| k).unwrap_or(id);
             let new_id = format!("{to}:{key}");
             if g.contains(&new_id) && !fixes.get(&new_id).is_some_and(|x| x.delete || x.retype.is_some()) {
-                plan.errors.push(format!("cannot retype {id}: {new_id} already exists"));
+                plan.errors.push(format!("{RETYPE_TAKEN}{id}: {new_id} already exists"));
             }
             id_map.insert(id.as_str(), new_id);
         }
@@ -3126,14 +3185,41 @@ struct TypedIssue<'g> {
     reason: String,
     /// The warning when it is acknowledged, with the accepted count.
     kept: String,
-    /// `reason` and `kept` as a stored plan keeps them, when they name what
-    /// only the planner may read (an undeclared property is data, not
-    /// vocabulary): see [`SchemaPlan::without_reader_facts`].
-    neutral: Option<(String, String)>,
+    /// When `reason` and `kept` name what only the planner may read (an
+    /// undeclared property is data, not vocabulary), how a stored plan says
+    /// them instead: see [`Neutral`] and
+    /// [`SchemaPlan::without_reader_facts`].
+    neutral: Option<Neutral<'g>>,
     /// What `needs_migration` suggests.
     resolvers: &'static str,
     remedy: Remedy<'g>,
     sample: Vec<String>,
+}
+
+/// How a stored plan says the issues of one kind that name what only the
+/// planner may read (D10): one text per kind and per list, counting the
+/// objects of the kind's issues that end up there. The changes' reasons
+/// count every holder; `needs_migration` the holders of the issues no
+/// migration resolves; the warnings those an `acknowledge` keeps.
+struct Neutral<'g> {
+    /// The kind whose issues share the texts.
+    kind: String,
+    /// The objects this issue is about.
+    holders: Vec<&'g str>,
+    /// The reason and the acknowledged warning for a count of objects of
+    /// the kind, naming nothing else.
+    texts: fn(usize, &str) -> (String, String),
+}
+
+/// What became of one issue.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    /// A migration resolves it.
+    Migrated,
+    /// An `acknowledge` keeps the data, with a warning.
+    Kept,
+    /// It needs a migration.
+    Needs,
 }
 
 /// The planner state a [`TypedIssue`] is resolved into.
@@ -3173,17 +3259,12 @@ impl Resolution<'_> {
     /// change or on the set) keeps the data with a warning; else it needs a
     /// migration.
     fn resolve(&mut self, issues: Vec<TypedIssue<'_>>, migs: &[Mig], base: &Schema, new: &Schema) {
+        let mut private: Vec<Resolved<'_>> = Vec::new();
         for issue in issues {
             *self.breaking = true;
-            if let Some((reason, kept)) = &issue.neutral {
-                self.private.extend([
-                    (format!("{}: {}", issue.reason, issue.resolvers), format!("{reason}: {}", issue.resolvers)),
-                    (issue.reason.clone(), reason.clone()),
-                    (issue.kept.clone(), kept.clone()),
-                ]);
-            }
             add_reason(self.impacts.as_mut_slice(), issue.change, issue.reason.clone());
-            match issue.remedy.migrations(migs, base, new) {
+            let needs = format!("{}: {}", issue.reason, issue.resolvers);
+            let outcome = match issue.remedy.migrations(migs, base, new) {
                 Some(used) => {
                     self.used.extend(used);
                     match &issue.remedy {
@@ -3197,9 +3278,26 @@ impl Resolution<'_> {
                         Remedy::DeleteLinks { links, .. } => self.link_del.extend(links.iter().cloned()),
                         Remedy::Nothing => {}
                     }
+                    Outcome::Migrated
                 }
-                None if acknowledges(migs, issue.change, issue.check) => self.warnings.push(issue.kept),
-                None => self.needs.push(format!("{}: {}", issue.reason, issue.resolvers)),
+                None if acknowledges(migs, issue.change, issue.check) => {
+                    self.warnings.push(issue.kept.clone());
+                    Outcome::Kept
+                }
+                None => {
+                    self.needs.push(needs.clone());
+                    Outcome::Needs
+                }
+            };
+            if let Some(neutral) = issue.neutral {
+                private.push(Resolved {
+                    neutral,
+                    outcome,
+                    reason: issue.reason.clone(),
+                    needs,
+                    kept: issue.kept,
+                    resolvers: issue.resolvers,
+                });
             }
             self.samples.push(IssueSample {
                 check: issue.check.into(),
@@ -3208,7 +3306,58 @@ impl Resolution<'_> {
                 sample: issue.sample,
             });
         }
+        self.private.extend(neutral_texts(&private));
     }
+}
+
+/// One resolved issue whose texts name what only the planner may read.
+struct Resolved<'g> {
+    neutral: Neutral<'g>,
+    outcome: Outcome,
+    /// The issue's reason, as the change lists it.
+    reason: String,
+    /// Its `needs_migration` entry.
+    needs: String,
+    /// Its warning when acknowledged.
+    kept: String,
+    resolvers: &'static str,
+}
+
+/// The texts a stored plan keeps instead of the private ones of `issues`,
+/// as [`SchemaPlan::private_texts`] pairs. Per kind, the reason counts every
+/// holder of the kind's issues, the `needs_migration` entry the holders of
+/// those no migration resolves, the warning those an `acknowledge` keeps.
+/// An object holding several of the kind's properties counts once.
+fn neutral_texts(issues: &[Resolved<'_>]) -> Vec<(String, String)> {
+    let count = |kind: &str, only: Option<Outcome>| -> usize {
+        let of_kind = issues.iter().filter(|r| r.neutral.kind == kind && only.is_none_or(|o| o == r.outcome));
+        of_kind.flat_map(|r| r.neutral.holders.iter().copied()).collect::<BTreeSet<&str>>().len()
+    };
+    let mut out = Vec::new();
+    for r in issues {
+        let (kind, texts) = (r.neutral.kind.as_str(), r.neutral.texts);
+        out.push((r.reason.clone(), texts(count(kind, None), kind).0));
+        match r.outcome {
+            Outcome::Needs => {
+                let stored = texts(count(kind, Some(Outcome::Needs)), kind).0;
+                out.push((r.needs.clone(), format!("{stored}: {}", r.resolvers)));
+            }
+            Outcome::Kept => out.push((r.kept.clone(), texts(count(kind, Some(Outcome::Kept)), kind).1)),
+            Outcome::Migrated => {}
+        }
+    }
+    out
+}
+
+/// The reason and the acknowledged warning of `n` objects of closed `kind`
+/// that hold properties it does not declare, naming none of them.
+fn unnamed_undeclared(n: usize, kind: &str) -> (String, String) {
+    (
+        format!("{n} {kind} entities hold properties that closed {kind} does not declare"),
+        format!(
+            "{n} {kind} entities keep properties that closed {kind} does not declare (acknowledged undeclared_property)"
+        ),
+    )
 }
 
 /// Does the set acknowledge the issues of `check` attributed to `change`
@@ -3541,12 +3690,37 @@ impl<'a, 'g> Evolution<'a, 'g> {
         })
     }
 
+    /// Does change `c` alter `rule` for a kind through a property of a type
+    /// of `above` (the kind's chain)? A closed kind refuses more once a
+    /// property is deleted or renamed away; a property's definition judges
+    /// values differently once put anew or changed.
+    fn alters_property(&self, c: &SchemaChange, above: &BTreeSet<&str>, rule: KindRule) -> bool {
+        match (c, rule) {
+            (
+                SchemaChange::DeleteProperty { object_type, .. } | SchemaChange::RenameProperty { object_type, .. },
+                KindRule::Closed | KindRule::Any,
+            ) => above.contains(object_type.as_str()),
+            (SchemaChange::PutProperty { object_type, name, def, .. }, KindRule::Any) => {
+                above.contains(object_type.as_str())
+                    && self
+                        .old
+                        .object_types
+                        .get(object_type)
+                        .and_then(|t| t.properties.get(name))
+                        .is_none_or(|old| value_rule(old) != value_rule(def))
+            }
+            _ => false,
+        }
+    }
+
     /// The change that alters `rule` for `kind`: the first put of it, of a
     /// type above it or of an interface it implements (in the new schema)
-    /// that changes that rule ([`Self::alters`]), else the first put of any
-    /// of them, else the first change whose scope holds it, else the one
-    /// that retypes objects into it ([`Self::retype_change`]). A put that
-    /// only edits a description is not what an issue is about.
+    /// that changes that rule ([`Self::alters`]), else the first property
+    /// change on one of those types that does ([`Self::alters_property`]),
+    /// else the first put of any of them, else the first change whose
+    /// scope holds it, else the one that retypes objects into it
+    /// ([`Self::retype_change`]). A put that only edits a description is
+    /// not what an issue is about.
     fn kind_change(&self, kind: &str, rule: KindRule) -> Option<usize> {
         let chain = self.new.type_chain(kind);
         let above: BTreeSet<&str> = chain
@@ -3558,6 +3732,7 @@ impl<'a, 'g> Evolution<'a, 'g> {
         changes
             .iter()
             .position(|c| self.alters(c, &above, rule))
+            .or_else(|| changes.iter().position(|c| self.alters_property(c, &above, rule)))
             .or_else(|| {
                 changes.iter().position(|c| match c {
                     SchemaChange::PutObjectType { name, .. } | SchemaChange::PutInterface { name, .. } => {
@@ -3671,8 +3846,8 @@ impl<'a, 'g> Evolution<'a, 'g> {
     /// is written anew in its new kind, whose rule never accepted what it
     /// brings). A property is named only to a planner who may read an
     /// object holding it (D10); the rest of a kind's are one issue that
-    /// names none. A stored plan names none: it holds one text per kind
-    /// over all of the kind's holders ([`TypedIssue::neutral`]).
+    /// names none. A stored plan names none: it holds one text per kind and
+    /// list, over the kind's holders that end up there ([`Neutral`]).
     fn closed_issues(&self, view: &Projection<'_>) -> Vec<TypedIssue<'g>> {
         let narrows = |k: &str| self.old.all_props(k).iter().any(|(p, _)| self.new.prop_def(k, p).is_none());
         let tightened: BTreeSet<&str> = self
@@ -3711,23 +3886,14 @@ impl<'a, 'g> Evolution<'a, 'g> {
                 self.retype_change(kind).or_else(|| self.kind_change(kind, KindRule::Closed))
             }
         };
-        let unnamed = |n: usize, kind: &str| {
-            (
-                format!("{n} {kind} entities hold properties that closed {kind} does not declare"),
-                format!(
-                    "{n} {kind} entities keep properties that closed {kind} does not declare (acknowledged \
-                     undeclared_property)"
-                ),
-            )
+        // A stored plan says one text per kind and list, over the objects of
+        // the kind's issues that end up there, named or not
+        // ([`neutral_texts`]), so its counts are the kind's.
+        let stored = |kind: &str, ents: &[&'g Entity]| Neutral {
+            kind: kind.to_string(),
+            holders: ents.iter().map(|e| e.id.as_str()).collect(),
+            texts: unnamed_undeclared,
         };
-        // A stored plan says one text per kind, over every object holding a
-        // property the kind does not declare, named or not: every issue of
-        // the kind maps to it, so its count is the kind's.
-        let mut holders: BTreeMap<String, BTreeSet<&'g str>> = BTreeMap::new();
-        for ((kind, _), ents) in &found {
-            holders.entry(kind.clone()).or_default().extend(ents.iter().map(|&e| e.id.as_str()));
-        }
-        let stored = |kind: &str| unnamed(holders.get(kind).map_or(0, BTreeSet::len), kind);
         let mut issues = Vec::new();
         let mut hidden: BTreeMap<String, Vec<(String, Vec<&'g Entity>)>> = BTreeMap::new();
         for ((kind, prop), ents) in found {
@@ -3741,22 +3907,23 @@ impl<'a, 'g> Evolution<'a, 'g> {
                 change: change(&kind),
                 reason: format!("{n} {kind} entities hold {prop}, which closed {kind} does not declare"),
                 kept: format!("{n} {kind} entities keep undeclared {prop} (acknowledged undeclared_property)"),
-                neutral: Some(stored(&kind)),
+                neutral: Some(stored(&kind, &ents)),
                 resolvers: "add drop_values or acknowledge with check undeclared_property",
                 sample: self.entity_sample(&ents),
                 remedy: Remedy::DropValues { kind, props: vec![(prop, ents)] },
             });
         }
         for (kind, props) in hidden {
-            let unread: BTreeSet<&str> =
-                props.iter().flat_map(|(_, ents)| ents.iter().map(|e| e.id.as_str())).collect();
-            let (reason, kept) = unnamed(unread.len(), &kind);
+            let unread: Vec<&'g Entity> = props.iter().flat_map(|(_, ents)| ents.iter().copied()).collect();
+            let neutral = stored(&kind, &unread);
+            let holders = neutral.holders.iter().collect::<BTreeSet<_>>().len();
+            let (reason, kept) = unnamed_undeclared(holders, &kind);
             issues.push(TypedIssue {
                 check: "undeclared_property",
                 change: change(&kind),
                 reason,
                 kept,
-                neutral: Some(stored(&kind)),
+                neutral: Some(neutral),
                 resolvers: "add drop_values or acknowledge with check undeclared_property",
                 sample: Vec::new(),
                 remedy: Remedy::DropValues { kind, props },
@@ -5066,7 +5233,7 @@ pub fn assess_risk(plan: &SchemaPlan, set: &SchemaChangeSet) -> (Risk, Vec<Strin
     }
     if plan.breaking {
         for imp in plan.changes.iter().filter(|i| i.breaking) {
-            high.push(format!("breaking: {} {} ({})", imp.op, imp.target, imp.reasons.join("; ")));
+            high.push(breaking_risk(&format!("{} {}", imp.op, imp.target), &imp.reasons.join("; ")));
         }
         if high.is_empty() {
             high.push("breaking: the change invalidates data or vocabulary in use".into());
@@ -5092,7 +5259,7 @@ pub fn assess_risk(plan: &SchemaPlan, set: &SchemaChangeSet) -> (Risk, Vec<Strin
     // A change that is not breaking lists only what it loosens (a breaking
     // one is named above with all its reasons).
     for imp in plan.changes.iter().filter(|i| !i.breaking && !i.reasons.is_empty()) {
-        medium.push(format!("loosens enforced declarations: {} {} ({})", imp.op, imp.target, imp.reasons.join("; ")));
+        medium.push(loosening_risk(&format!("{} {}", imp.op, imp.target), &imp.reasons.join("; ")));
     }
     for f in plan.lint.iter().filter(|f| f.check == crate::lint::CLOSURE_CHANGED) {
         medium.push(format!("stops enabled {} until a person enables it again", f.target));
@@ -5509,7 +5676,7 @@ impl Ontology {
         }
         let ctx = migration_ctx(&ActionContext::new(p.clone(), self.options().default_workspace.clone()));
         if let Err(e) = self.stage_only(g, schema, &ctx, planned.mutations.clone(), true) {
-            planned.plan.errors.push(format!("migration does not validate: {e}"));
+            planned.plan.errors.push(format!("{MIGRATION_INVALID}: {e}"));
             planned.plan.valid = false;
         }
     }
@@ -5674,8 +5841,10 @@ impl Ontology {
             });
             // Overridden locks are recorded with the change, and locks follow
             // the definitions they name: released on delete, moved on rename.
-            let overridden: Vec<&LockViolation> =
-                planned.plan.locked_violations.iter().filter(|v| v.overridden).collect();
+            // The event is read by every member of the workspace, so the
+            // violations' reasons name nothing only the committer may read
+            // (D10).
+            let overridden = planned.plan.stored_overrides();
             if !overridden.is_empty() {
                 let followed =
                     locks::follow(&planned.plan.locked_violations, &held, &schema, &ctx.principal.id, &fmt_ts(now));
@@ -6147,5 +6316,86 @@ mod tests {
         let view = Projection::new(&fixes, &del, &moves);
         let touched: Vec<&str> = ev.touched(&view).into_iter().map(|e| e.id.as_str()).collect();
         assert_eq!(touched, ["person:b", "project:p2"]);
+    }
+
+    /// A plan whose one change closes vendor over 10 readable holders of
+    /// color and 1 unreadable holder of a property it may not name: the
+    /// private texts the planner gives, as resolution leaves them.
+    fn plan_with_merging_counts() -> SchemaPlan {
+        let named = "10 vendor entities hold color, which closed vendor does not declare".to_string();
+        let hidden = "1 vendor entities hold properties that closed vendor does not declare".to_string();
+        let neutral = "11 vendor entities hold properties that closed vendor does not declare".to_string();
+        let reasons = vec![named.clone(), hidden.clone()];
+        let joined = reasons.join("; ");
+        SchemaPlan {
+            valid: true,
+            breaking: true,
+            changes: vec![ChangeImpact {
+                op: "put_object_type".into(),
+                target: "vendor".into(),
+                breaking: true,
+                reasons,
+                ..Default::default()
+            }],
+            locked_violations: vec![LockViolation {
+                section: "object_types".into(),
+                name: "vendor".into(),
+                change: "put_object_type vendor".into(),
+                touch: locks::Touch::BreakingChange,
+                reason: locks::breaking_reason(&joined),
+                renamed_to: None,
+                lock_reason: String::new(),
+                locked_by: "ada".into(),
+                overridden: false,
+            }],
+            risk_reasons: vec![breaking_risk("put_object_type vendor", &joined)],
+            private_texts: vec![(named, neutral.clone()), (hidden, neutral)],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_lock_reason_and_the_risk_quote_a_changes_neutral_reasons_whole() {
+        let mut plan = plan_with_merging_counts();
+        plan.neutralize();
+        // "1 vendor ..." is also the end of "11 vendor ...": only whole
+        // entries are swapped, so the count stays the kind's.
+        let neutral = "11 vendor entities hold properties that closed vendor does not declare";
+        assert_eq!(plan.changes[0].reasons, [neutral]);
+        assert_eq!(plan.locked_violations[0].reason, format!("a breaking change to the locked definition: {neutral}"));
+        assert_eq!(plan.risk_reasons, [format!("breaking: put_object_type vendor ({neutral})")]);
+        // Where a rename moves the lock still follows the quote.
+        let mut plan = plan_with_merging_counts();
+        plan.locked_violations[0].reason.push_str(" (the locked definition is named supplier by then)");
+        plan.neutralize();
+        assert_eq!(
+            plan.locked_violations[0].reason,
+            format!(
+                "a breaking change to the locked definition: {neutral} (the locked definition is named supplier by then)"
+            )
+        );
+    }
+
+    #[test]
+    fn a_stored_refusal_leaves_out_the_data_a_plan_error_quotes() {
+        let plan = SchemaPlan {
+            valid: false,
+            errors: vec![
+                "migration does not validate: invalid: gadget.code must be one of a, b, got \"secret\"".into(),
+                "cannot retype gadget:g1: device:g1 already exists".into(),
+                "change 1 (put_object_type device): unknown property".into(),
+            ],
+            ..Default::default()
+        };
+        // The planner is told every detail...
+        let own = plan.refusal().to_string();
+        assert!(own.contains("secret") && own.contains("gadget:g1"), "{own}");
+        // ...a record others read keeps what failed, and vocabulary errors as they are.
+        assert_eq!(
+            plan.stored_refusal().to_string(),
+            "invalid: schema change rejected: migration does not validate (its error names stored data, which this \
+             record leaves out); cannot retype an object: its new id already exists; change 1 (put_object_type \
+             device): unknown property"
+        );
     }
 }
