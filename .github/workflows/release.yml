@@ -246,9 +246,12 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      # Only the archives: the image builds also upload their digests and `.dockerbuild` records,
+      # which are no release files (and the records fail to download here).
       - uses: actions/download-artifact@v4
         with:
           path: dist
+          pattern: onto-*
           merge-multiple: true
       - name: Checksums
         working-directory: dist
