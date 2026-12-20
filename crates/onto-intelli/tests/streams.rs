@@ -277,17 +277,19 @@ async fn shared_pages_are_counted_and_dropped_once_passed() {
     let mut a = i.subscribe_changes(p.clone(), tasks(), Start::Earliest, None).await.unwrap();
     let mut b = i.subscribe_changes(p, tasks(), Start::Earliest, None).await.unwrap();
     records(&mut a, 200).await;
-    let mut held = 0;
+    // `b` reads ahead until its channel is full and drops pages as it goes, so
+    // the totals are compared until they were read with no drop in between.
+    let (mut held, mut counted) = (0, false);
     for _ in 0..200 {
         held = hub.cache_bytes();
-        if held > 0 {
+        counted = hub.bytes() >= held && i.estimated_bytes() >= held as u64 + i.ontology().estimated_bytes();
+        if held > 0 && counted {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(held > 0, "pages kept for the member behind");
-    assert!(hub.bytes() >= held);
-    assert!(i.estimated_bytes() >= held as u64 + i.ontology().estimated_bytes());
+    assert!(counted, "the pages count in the hub's bytes and in estimated_bytes");
     // Once both have passed them, the pages go.
     records(&mut b, 200).await;
     let mut left = usize::MAX;

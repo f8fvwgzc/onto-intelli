@@ -911,7 +911,8 @@ async fn health_and_stats_show_switches_paused_counts_and_runs() {
 #[tokio::test]
 async fn stats_health_and_tenant_report_show_lag_gaps_and_outbox_states() {
     use onto_intelli::core::outbox::{Attempt, OutboxKind, OutboxRow, OutboxState, SOURCE_TEST};
-    let i = open(|_| {}).await;
+    // No fan-out worker: it would move the endpoint's cursor between two reports.
+    let i = open(|c| c.webhooks.workers = false).await;
     ok(
         &i,
         &admin(),
