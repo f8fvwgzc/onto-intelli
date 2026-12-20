@@ -6,7 +6,9 @@ use serde_json::json;
 
 use onto_intelli::blocking::BlockingIntelli;
 use onto_intelli::intent::Intent;
-use onto_intelli::{AnswerMode, AskMode, AskRequest, Config, Intelli, Principal, Role, seed};
+use onto_intelli::{
+    ActionContext, AnswerMode, AskMode, AskRequest, Config, EntityInput, Intelli, Mutation, Principal, Role, seed,
+};
 
 async fn demo() -> Arc<Intelli> {
     demo_with(|_| {}).await
@@ -41,6 +43,47 @@ async fn ownership_and_assignment_are_deterministic() {
     assert_eq!(r.intent, Intent::Assignee);
     assert!(r.answer.contains("Kenji Tanaka"), "{}", r.answer);
     assert!(r.answer.contains("Payments Team"), "{}", r.answer);
+}
+
+#[tokio::test]
+async fn responsibility_falls_back_to_the_owner_when_nobody_is_assigned() {
+    let i = demo().await;
+    i.ontology()
+        .apply(
+            &ActionContext::new(admin(), "acme"),
+            vec![
+                Mutation::Upsert(EntityInput::new("issue", "501", "Checkout typo").link("belongs_to", "project:alpha")),
+                Mutation::Upsert(EntityInput::new("issue", "502", "Slow vacuum").link("affects", "service:postgres")),
+                Mutation::Upsert(EntityInput::new("project", "nomad", "Project Nomad")),
+            ],
+        )
+        .unwrap();
+
+    // A direct owner.
+    let r = ask(&i, "Which team is responsible for Project Alpha?").await;
+    assert_eq!(r.mode, AnswerMode::Deterministic);
+    assert!(r.answer.contains("is owned by Payments Team"), "{}", r.answer);
+    assert!(r.answer.contains("Nobody is assigned to it"), "{}", r.answer);
+
+    // An assignee still comes first.
+    let r = ask(&i, "Who is responsible for issue #421?").await;
+    assert!(r.answer.contains("is assigned to Kenji Tanaka"), "{}", r.answer);
+    assert!(!r.answer.contains("Nobody is assigned"), "{}", r.answer);
+
+    // The owner of the project the issue belongs to.
+    let r = ask(&i, "Who is responsible for issue #501?").await;
+    assert_eq!(r.mode, AnswerMode::Deterministic);
+    assert!(r.answer.contains("owned by Payments Team"), "{}", r.answer);
+
+    // The owner of the affected service, named once.
+    let r = ask(&i, "Who is responsible for issue #502?").await;
+    assert!(r.answer.contains("owned by Platform Team"), "{}", r.answer);
+    assert!(!r.answer.contains("Accountable team"), "{}", r.answer);
+
+    // Neither an assignee nor an owner.
+    let r = ask(&i, "Who is responsible for Project Nomad?").await;
+    assert_eq!(r.mode, AnswerMode::Deterministic);
+    assert!(r.answer.contains("is not assigned to anyone"), "{}", r.answer);
 }
 
 #[tokio::test]

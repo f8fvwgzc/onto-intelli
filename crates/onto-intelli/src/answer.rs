@@ -43,6 +43,26 @@ fn plural(kind: &str, n: usize) -> String {
     }
 }
 
+/// Who owns `x`: its direct owners, else the team the schema's rules derive.
+/// `None` when the graph records neither.
+fn ownership(onto: &Ontology, p: &Principal, x: &Entity) -> onto_core::Result<Option<Direct>> {
+    let owners = onto.neighbors(p, &x.id, Some("owned_by"))?;
+    if !owners.is_empty() {
+        let names: Vec<String> = owners.iter().map(|(_, e)| label(e)).collect();
+        let facts = owners.iter().map(|(r, e)| format!("{} {r} {}", x.id, e.id)).collect();
+        return Ok(Some(Direct { answer: format!("{} is owned by {}.", label(x), join(&names)), facts }));
+    }
+    let inferred =
+        onto.infer(p, &x.id)?.into_iter().find(|i| matches!(i.rel.as_str(), "owning_team" | "accountable_team"));
+    let Some(inf) = inferred else { return Ok(None) };
+    let team = onto.get(p, &inf.to)?;
+    let path = onto.path_text(&inf.because);
+    Ok(Some(Direct {
+        answer: format!("{} has no direct owner; it is owned by {} through {path}.", label(x), label(&team)),
+        facts: vec![format!("derived: {} {} {}", inf.from, inf.rel, inf.to)],
+    }))
+}
+
 pub fn try_answer(
     onto: &Ontology,
     question: &str,
@@ -60,41 +80,26 @@ pub fn try_answer(
     match c.intent {
         Intent::Owner => {
             let x = first()?;
-            let owners = onto.neighbors(p, &x.id, Some("owned_by")).ok()?;
-            if !owners.is_empty() {
-                let names: Vec<String> = owners.iter().map(|(_, e)| label(e)).collect();
-                let facts = owners.iter().map(|(r, e)| format!("{} {r} {}", x.id, e.id)).collect();
-                return Some(Direct { answer: format!("{} is owned by {}.", label(&x), join(&names)), facts });
-            }
-            let inferred: Vec<_> = onto
-                .infer(p, &x.id)
-                .ok()?
-                .into_iter()
-                .filter(|i| matches!(i.rel.as_str(), "owning_team" | "accountable_team"))
-                .collect();
-            if let Some(inf) = inferred.first() {
-                let team = onto.get(p, &inf.to).ok()?;
-                let path = onto.path_text(&inf.because);
-                return Some(Direct {
-                    answer: format!(
-                        "{} has no direct owner; it is owned by {} through {path}.",
-                        label(&x),
-                        label(&team)
-                    ),
-                    facts: vec![format!("derived: {} {} {}", inf.from, inf.rel, inf.to)],
-                });
-            }
-            Some(Direct { answer: format!("{} has no recorded owner.", label(&x)), facts: vec![] })
+            Some(
+                ownership(onto, p, &x).ok()?.unwrap_or_else(|| Direct {
+                    answer: format!("{} has no recorded owner.", label(&x)),
+                    facts: vec![],
+                }),
+            )
         }
         Intent::Assignee => {
             let x = first()?;
             let assignees = onto.neighbors(p, &x.id, Some("assigned_to")).ok()?;
             let mut facts: Vec<String> = assignees.iter().map(|(r, e)| format!("{} {r} {}", x.id, e.id)).collect();
-            let mut answer = if assignees.is_empty() {
-                format!("{} is not assigned to anyone.", label(&x))
-            } else {
+            let mut answer = if !assignees.is_empty() {
                 let names: Vec<String> = assignees.iter().map(|(_, e)| label(e)).collect();
                 format!("{} is assigned to {}.", label(&x), join(&names))
+            } else if let Some(owned) = ownership(onto, p, &x).ok().flatten() {
+                // "Who is responsible for X?" has an answer when X only has an owner.
+                facts.extend(owned.facts);
+                format!("{} Nobody is assigned to it.", owned.answer)
+            } else {
+                format!("{} is not assigned to anyone.", label(&x))
             };
             for (_, a) in &assignees {
                 let teams = onto.neighbors(p, &a.id, Some("member_of")).unwrap_or_default();
@@ -106,14 +111,19 @@ pub fn try_answer(
             }
             for inf in onto.infer(p, &x.id).unwrap_or_default() {
                 let relevant = inf.rel == "accountable_team" || (assignees.is_empty() && inf.rel == "escalate_to");
-                if relevant && let Ok(t) = onto.get(p, &inf.to) {
+                let fact = format!("derived: {} {} {}", inf.from, inf.rel, inf.to);
+                // The ownership sentence may already rest on this fact.
+                if relevant
+                    && !facts.contains(&fact)
+                    && let Ok(t) = onto.get(p, &inf.to)
+                {
                     let verb = if inf.rel == "escalate_to" {
                         "Escalate to"
                     } else {
                         "Accountable team (owns the affected system):"
                     };
                     answer.push_str(&format!(" {verb} {}.", label(&t)));
-                    facts.push(format!("derived: {} {} {}", inf.from, inf.rel, inf.to));
+                    facts.push(fact);
                 }
             }
             Some(Direct { answer, facts })
