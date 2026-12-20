@@ -3535,7 +3535,8 @@ mod tests {
         rt.block_on(async {
             let pool = sqlx::postgres::PgPoolOptions::new()
                 .max_connections(1)
-                .acquire_timeout(std::time::Duration::from_millis(200))
+                // Also the limit for connecting, which a busy server can make slow.
+                .acquire_timeout(std::time::Duration::from_secs(5))
                 .connect(&url)
                 .await
                 .unwrap();

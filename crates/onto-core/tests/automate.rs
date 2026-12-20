@@ -883,7 +883,7 @@ mod runtime {
     fn check_crash(f: Fixture) {
         let retry = RetryPolicy::default();
         // Worker A claims, then dies before its commit lands.
-        let a = f.lease("worker-a", 200);
+        let a = f.lease("worker-a", 60_000);
         let mut run = f.block();
         assert!(f.claim(&mut run, &a));
         f.flaky.fail_next(1, false);
@@ -895,8 +895,10 @@ mod runtime {
         // A's own recovery (same epoch) does not see it: only a new holder does.
         assert!(f.o.store().runs_running(a.epoch, 10).unwrap().is_empty());
 
-        // Its lease runs out; worker B takes over and recovers the run.
-        std::thread::sleep(std::time::Duration::from_millis(400));
+        // Its lease runs out (cut short only now, so a slow store cannot lose it
+        // before the claim); worker B takes over and recovers the run.
+        assert_eq!(f.lease("worker-a", 1).epoch, a.epoch, "a renewal keeps the epoch");
+        std::thread::sleep(std::time::Duration::from_millis(50));
         let b = f.lease("worker-b", 60_000);
         assert!(b.epoch > a.epoch);
         let recovered = f.o.recover_runs(&b, &retry, false).unwrap();
